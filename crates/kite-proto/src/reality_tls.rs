@@ -813,7 +813,203 @@ impl crate::Outbound for VlessRealityOutbound {
             let hdr = encode_vless_reality_header(&uuid, &target, params.flow.as_deref())?;
             tls.write_all(&hdr).await.context("send VLESS Reality header")?;
             tls.flush().await.context("flush VLESS Reality header")?;
-            Ok(Box::new(crate::vless::VlessStream::new(tls)) as Box<dyn crate::AsyncStream>)
+            let vless = crate::vless::VlessStream::new(tls);
+            let use_vision = params
+                .flow
+                .as_deref()
+                .is_some_and(|f| f.starts_with("xtls-rprx-vision"));
+            if use_vision {
+                Ok(Box::new(VisionStream::new(vless, uuid)) as Box<dyn crate::AsyncStream>)
+            } else {
+                Ok(Box::new(vless) as Box<dyn crate::AsyncStream>)
+            }
         })
+    }
+}
+
+const VISION_CMD_CONTINUE: u8 = 0x00;
+const VISION_CMD_END: u8 = 0x01;
+const VISION_CMD_DIRECT: u8 = 0x02;
+
+/// Minimal pure-Rust `xtls-rprx-vision` stream wrapper (safe padded framing).
+pub struct VisionStream<S> {
+    inner: S,
+    uuid: [u8; 16],
+    tx_started: bool,
+    rx_started: bool,
+    rx_direct: bool,
+    rx_raw: Vec<u8>,
+    rx_plain: Vec<u8>,
+    rx_plain_pos: usize,
+    rx_content_left: usize,
+    rx_pad_left: usize,
+    rx_expect_direct_after: bool,
+    tx_buf: Vec<u8>,
+    tx_pos: usize,
+}
+
+impl<S> VisionStream<S> {
+    pub fn new(inner: S, uuid: [u8; 16]) -> Self {
+        Self {
+            inner,
+            uuid,
+            tx_started: false,
+            rx_started: false,
+            rx_direct: false,
+            rx_raw: Vec::with_capacity(4096),
+            rx_plain: Vec::with_capacity(4096),
+            rx_plain_pos: 0,
+            rx_content_left: 0,
+            rx_pad_left: 0,
+            rx_expect_direct_after: false,
+            tx_buf: Vec::new(),
+            tx_pos: 0,
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        loop {
+            if this.rx_plain_pos < this.rx_plain.len() {
+                let n = (this.rx_plain.len() - this.rx_plain_pos).min(buf.remaining());
+                buf.put_slice(&this.rx_plain[this.rx_plain_pos..this.rx_plain_pos + n]);
+                this.rx_plain_pos += n;
+                return Poll::Ready(Ok(()));
+            }
+            if this.rx_direct && this.rx_raw.is_empty() {
+                return Pin::new(&mut this.inner).poll_read(cx, buf);
+            }
+            // Drain buffered rx_raw bytes through Vision state machine.
+            if !this.rx_raw.is_empty() {
+                if this.rx_direct {
+                    let n = this.rx_raw.len().min(buf.remaining());
+                    buf.put_slice(&this.rx_raw[..n]);
+                    this.rx_raw.drain(..n);
+                    return Poll::Ready(Ok(()));
+                }
+                if this.rx_content_left > 0 {
+                    let n = this.rx_raw.len().min(this.rx_content_left);
+                    this.rx_plain.clear();
+                    this.rx_plain.extend_from_slice(&this.rx_raw[..n]);
+                    this.rx_plain_pos = 0;
+                    this.rx_raw.drain(..n);
+                    this.rx_content_left -= n;
+                    if this.rx_content_left == 0 && this.rx_pad_left == 0 && this.rx_expect_direct_after {
+                        this.rx_direct = true;
+                    }
+                    continue;
+                }
+                if this.rx_pad_left > 0 {
+                    let n = this.rx_raw.len().min(this.rx_pad_left);
+                    this.rx_raw.drain(..n);
+                    this.rx_pad_left -= n;
+                    if this.rx_pad_left == 0 && this.rx_expect_direct_after {
+                        this.rx_direct = true;
+                    }
+                    continue;
+                }
+                if !this.rx_started {
+                    if this.rx_raw.len() < 16 {
+                        // need more bytes for initial UUID prefix
+                    } else {
+                        if this.rx_raw[..16] == this.uuid {
+                            this.rx_raw.drain(..16);
+                        }
+                        this.rx_started = true;
+                        continue;
+                    }
+                } else if this.rx_raw.len() >= 5 {
+                    let cmd = this.rx_raw[0];
+                    let content_len = u16::from_be_bytes([this.rx_raw[1], this.rx_raw[2]]) as usize;
+                    let pad_len = u16::from_be_bytes([this.rx_raw[3], this.rx_raw[4]]) as usize;
+                    this.rx_raw.drain(..5);
+                    this.rx_content_left = content_len;
+                    this.rx_pad_left = pad_len;
+                    this.rx_expect_direct_after = cmd == VISION_CMD_END || cmd == VISION_CMD_DIRECT;
+                    if content_len == 0 && pad_len == 0 && this.rx_expect_direct_after {
+                        this.rx_direct = true;
+                    }
+                    continue;
+                }
+            }
+            let mut tmp = [0u8; 4096];
+            let mut rbuf = ReadBuf::new(&mut tmp);
+            match Pin::new(&mut this.inner).poll_read(cx, &mut rbuf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {
+                    let got = rbuf.filled().len();
+                    if got == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
+                    this.rx_raw.extend_from_slice(&tmp[..got]);
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        while this.tx_pos < this.tx_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "vision write zero")))
+                }
+                Poll::Ready(Ok(n)) => this.tx_pos += n,
+            }
+        }
+        let chunk = &buf[..buf.len().min(8192)];
+        this.tx_buf.clear();
+        if !this.tx_started {
+            this.tx_buf.extend_from_slice(&this.uuid);
+            this.tx_started = true;
+        }
+        this.tx_buf.push(VISION_CMD_CONTINUE);
+        this.tx_buf.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        this.tx_buf.extend_from_slice(&0u16.to_be_bytes()); // pad_len = 0
+        this.tx_buf.extend_from_slice(chunk);
+        this.tx_pos = 0;
+
+        while this.tx_pos < this.tx_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
+                Poll::Pending => break,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(io::ErrorKind::WriteZero, "vision write zero")))
+                }
+                Poll::Ready(Ok(n)) => this.tx_pos += n,
+            }
+        }
+        Poll::Ready(Ok(chunk.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        while this.tx_pos < this.tx_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(n)) => this.tx_pos += n,
+            }
+        }
+        Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
