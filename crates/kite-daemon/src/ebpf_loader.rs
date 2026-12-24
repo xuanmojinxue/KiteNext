@@ -26,7 +26,7 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 // Stable Linux UAPI constants.
 const BPF_CGROUP_SOCK_OPS: u32 = 3;

@@ -1,0 +1,32 @@
+[listen]
+tcp_port = 12346
+udp_port = 0
+# cgroup = "/sys/fs/cgroup"
+
+[policy]
+# Domestic suffix defaults (.cn, .qq.com, .baidu.com, .taobao.com, .miui.com, ...)
+direct_cn_defaults = true
+# skip_uids = [10218]
+direct_packages = ["com.tencent.mm"]
+proxy_packages = ["org.telegram.messenger"]
+# background_block_packages = []
+# direct_domains = []
+# proxy_domains = []
+# direct_cidrs = ["192.168.0.0/16"]
+
+[policy.app_pins]
+# "com.example.game" = "hy2-main"
+
+[control]
+uds_path = "/data/adb/kite-next/run/ctl.sock"
+# allowed_uids = [10300]
+
+# Optional single Hysteria2 node (or use multiple [[proxy.hysteria2_nodes]]):
+# [proxy.hysteria2]
+# name = "hy2-main"
+# server = "203.0.113.10"
+# port = 443
+# password = "CHANGE_ME"
+# sni = "example.com"
+# obfs_password = "CHANGE_ME"
+# insecure = false

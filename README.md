@@ -1,36 +1,45 @@
 # KiteNext
 
-Kite v2 — 新一代透明代理内核（从零设计，**零 `daens` / 零 `kite0` veth / 默认纯 Rust 编译**）。
+Kite v2 — 新一代 **Root eBPF 透明代理内核**（非 Android VPN / 无 `tun0` / 无 `daens` / 无 `kite0` veth）。
 
 ## 第一设计原则
 
 **正确性优先于内核加速，内核加速优先于代码规模。**
 
-### 7 大核心目标
-1. 本机已知直连流量尽可能接近原生网络性能（硬件 GSO/GRO/FISA 全速直通）。
-2. 代理流量采用短决策路径、连接复用和低开销转发。
-3. DNS、域名、应用 UID 与目标 IP 的关联必须可靠。
-4. Android 网络切换时尽量保留可继续使用的连接。
-5. 不确定流量宁可走安全的慢路径，也不允许错误直连。
-6. 内核不具备必要能力时，自动降级到兼容后端（`cgroup+tproxy` → `tproxy-only` → `tun-fallback`）。
-7. daemon 异常退出或升级时，新建流量优先恢复正常网络（`BPF_LINK` 自动摘除 + 平滑热切换）。
+### 核心特性（已全部实测验证）
+- **极薄 eBPF 数据面（6.4 KB）**：`connect4` / `connect6` + `sock_ops` + `bpf_get_socket_cookie` 交接表，**零 `skb_pull_data` / 零 `frag_list` 触碰**，同时兼容 **Android Linux 5.4.233** 与 **6.6+**。
+- **纯 Rust 零 C++ 依赖**：无需 `boring-sys`、`cmake`、`libclang`，日常增量编译仅需 2~4 秒。
+- **协议栈**：纯 Rust `Hysteria2`（`quinn` + `h3` + `Salamander` UDP 混淆 + TCP/UDP 数据报）、`VLESS` TLS、`Trojan` TLS、`DirectOutbound`（支持 `SO_BINDTODEVICE` 双 WAN）。
+- **一等公民移动端能力**：Android `/data/system/packages.list` 完整包名表、无锁 `ArcSwap<PolicySnapshot>`、后台拦截、节点 Pin、无损 TLS SNI / HTTP `Host` 嗅探、`proxy_domains` 优先于 `direct_domains` 的域名分流。
+- **防污点 `DirectMap` 缓存（`kite-dns`）**：共享 CDN/Anycast IP 被代理域名命中后立即吊销直连资格并打污点。
+- **零轮询事件驱动**：`AF_NETLINK` 仅在 `(v4_ip, v6_/64_prefix)` 真实变化时递增 `NetworkEpoch`，自动失效 DNS 动态缓存并排空旧 QUIC/H3 会话。
+- **安全控制面**：Unix Domain Socket + 内核 `SO_PEERCRED` UID 鉴权，不暴露 `127.0.0.1:9090` 端口。
 
-## 当前阶段：M1（Android 内核能力探测与 ABI 骨架）
+## Workspace 结构
 
-- `crates/kite-ebpf-abi`：`no_std` 共享 ABI（`KiteParams`、`SockMeta`、`TcpHandoverKey`、`DirectLpmKey4/6`、`DirectEntry`）。
-- `crates/kite-daemon`：
-  - `kite-next probe [--json]`：探测内核版本、cgroup2 挂载、Android `netd` legacy cgroup hook 状态、IPv4/IPv6 `TPROXY` 与 `IP_RECVORIGDSTADDR` 支持，输出推荐后端等级。
-  - `kite-next info`：输出版本与共享 ABI 结构体大小。
+- `crates/kite-ebpf-abi`：`no_std` 内核/用户态共享 ABI
+- `crates/kite-ebpf`：6.4 KB Aya eBPF 程序（`bpfel-unknown-none`）
+- `crates/kite-dns`：防污点 `DirectMap` 晋升缓存
+- `crates/kite-proto`：出站抽象、`NodeGroup`、Hysteria2（TCP/UDP）、VLESS TLS、Trojan TLS
+- `crates/kite-daemon`：CLI、探测器、加载器、UDS 控制面、TOML 配置、订阅解析、SNI 嗅探、Netlink 监听、域名规则引擎
 
-## 构建与测试
+## 常用命令
 
 ```bash
-# 本机测试（纯 Rust，无需 cmake / libclang / boring-sys）
-cargo test
+# 本机单元测试
+cargo test --workspace
 
-# 运行探测
-cargo run -p kite-daemon -- probe
+# 编译 eBPF 对象（6.4 KB）
+./crates/kite-ebpf/build-ebpf.sh
 
 # 交叉编译 Android (aarch64-unknown-linux-musl)
 ./build-android.sh
+
+# 真机命令
+kite-next probe [--json]
+kite-next packages [--filter <kw>]
+kite-next udp-probe --port 12347
+kite-next m1-test --bpf /data/local/tmp/kitenext/kite-ebpf --config /data/local/tmp/kitenext/kite.toml
+kite-next ctl status
+kite-next detach   # Linux < 5.7 强杀后的 Fail-Safe 恢复
 ```

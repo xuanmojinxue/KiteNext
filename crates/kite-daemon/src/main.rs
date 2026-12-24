@@ -6,6 +6,7 @@ mod policy;
 mod probe;
 mod rules;
 mod sniffer;
+mod sub;
 mod uds_ctl;
 mod udp_tproxy;
 
