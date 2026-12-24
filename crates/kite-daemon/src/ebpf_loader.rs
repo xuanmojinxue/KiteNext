@@ -310,9 +310,17 @@ pub async fn run_m1_test(
     proxy_cfg: &ProxyConfig,
 ) -> Result<()> {
     let skip_uids = &policy_cfg.skip_uids;
+    let mut direct_domains = policy_cfg.direct_domains.clone();
+    if let Some(ref p) = policy_cfg.direct_domains_file {
+        direct_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
+    }
+    let mut proxy_domains = policy_cfg.proxy_domains.clone();
+    if let Some(ref p) = policy_cfg.proxy_domains_file {
+        proxy_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
+    }
     let domain_rules = Arc::new(DomainRules::build(
-        &policy_cfg.direct_domains,
-        &policy_cfg.proxy_domains,
+        &direct_domains,
+        &proxy_domains,
         policy_cfg.direct_cn_defaults,
     ));
     let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();

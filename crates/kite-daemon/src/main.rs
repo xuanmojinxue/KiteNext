@@ -9,6 +9,7 @@ mod sniffer;
 mod sub;
 mod sub_sync;
 mod uds_ctl;
+mod udp_relay;
 mod udp_tproxy;
 
 use anyhow::Result;

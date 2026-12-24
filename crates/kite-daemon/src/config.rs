@@ -82,6 +82,10 @@ pub struct PolicyConfig {
     pub proxy_domains: Vec<String>,
     /// Include compact built-in CN direct suffixes (`.cn`, `.qq.com`, `.baidu.com`, ...).
     pub direct_cn_defaults: bool,
+    /// Optional path to a newline-delimited domestic suffix list file.
+    pub direct_domains_file: Option<String>,
+    /// Optional path to a newline-delimited proxy suffix list file.
+    pub proxy_domains_file: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

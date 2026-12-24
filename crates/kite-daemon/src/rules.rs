@@ -58,6 +58,24 @@ impl DomainRules {
         }
     }
 
+    /// Parse newline-delimited domain suffixes (ignoring blank lines and `#` comments).
+    pub fn parse_suffix_list(content: &str) -> Vec<String> {
+        content
+            .lines()
+            .map(|line| line.split('#').next().unwrap_or("").trim())
+            .filter(|s| !s.is_empty())
+            .map(normalize_suffix)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    pub fn load_suffix_file(path: &std::path::Path) -> Vec<String> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => Self::parse_suffix_list(&content),
+            Err(_) => Vec::new(),
+        }
+    }
+
     /// Match a domain name against suffix rules. Proxy rules win on conflict.
     pub fn match_domain(&self, domain: &str) -> DomainMatch {
         let host = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -113,5 +131,18 @@ mod tests {
         assert_eq!(rules.match_domain("blocked.qq.com"), DomainMatch::Proxy);
         assert_eq!(rules.match_domain("api.blocked.qq.com"), DomainMatch::Proxy);
         assert_eq!(rules.match_domain("www.google.com"), DomainMatch::Unmatched);
+    }
+
+    #[test]
+    fn parses_external_suffix_rule_files_with_comments() {
+        let raw = "\
+# domestic domains
+.cn
+  jd.com   # inline comment
+
+taobao.com.
+";
+        let list = DomainRules::parse_suffix_list(raw);
+        assert_eq!(list, vec!["cn", "jd.com", "taobao.com"]);
     }
 }
