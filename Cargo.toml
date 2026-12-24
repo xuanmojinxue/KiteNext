@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/kite-ebpf-abi",
+    "crates/kite-dns",
+    "crates/kite-proto",
     "crates/kite-daemon",
 ]
 

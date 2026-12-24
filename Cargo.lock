@@ -264,8 +264,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "kite-dns"
+version = "0.1.0"
+
+[[package]]
 name = "kite-ebpf-abi"
 version = "0.1.0"
+
+[[package]]
+name = "kite-proto"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "tokio",
+]
 
 [[package]]
 name = "lazy_static"
