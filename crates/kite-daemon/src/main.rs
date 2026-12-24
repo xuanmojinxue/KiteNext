@@ -1,5 +1,7 @@
 mod ebpf_loader;
+mod pkg_map;
 mod probe;
+mod udp_tproxy;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -44,6 +46,18 @@ enum Command {
         /// cgroup2 root path (auto-detected if omitted).
         #[arg(long)]
         cgroup: Option<String>,
+    },
+    /// List Android UID -> full package name mappings from /data/system/packages.list.
+    Packages {
+        /// Optional substring filter.
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Probe dual-stack UDP TPROXY bind (`IP_TRANSPARENT` + `RECVORIGDSTADDR`).
+    UdpProbe {
+        /// UDP port to bind for verification.
+        #[arg(long, default_value_t = 12347)]
+        port: u16,
     },
     /// Print build version and ABI sizes.
     Info,
@@ -106,6 +120,35 @@ async fn main() -> Result<()> {
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
             ebpf_loader::detach_m1_hooks(&cg)?;
+        }
+        Command::Packages { filter } => {
+            let map = pkg_map::PackageMap::load_default();
+            let mut entries: Vec<_> = map
+                .iter()
+                .filter(|(_, pkg)| {
+                    filter
+                        .as_deref()
+                        .is_none_or(|f| pkg.to_ascii_lowercase().contains(&f.to_ascii_lowercase()))
+                })
+                .collect();
+            entries.sort_by_key(|(uid, _)| *uid);
+            println!("loaded {} packages (showing {})", map.len(), entries.len());
+            for (uid, pkg) in entries {
+                println!("  {uid:<8} {pkg}");
+            }
+        }
+        Command::UdpProbe { port } => {
+            let v4 = udp_tproxy::bind_tproxy_udp(std::net::SocketAddr::from(([0, 0, 0, 0], port)));
+            let v6 = udp_tproxy::bind_tproxy_udp(std::net::SocketAddr::from(([0u16; 8], port)));
+            println!("UDP TPROXY v4 (:{port}): {}", if v4.is_ok() { "OK" } else { "FAILED" });
+            if let Err(e) = &v4 {
+                println!("  v4 error: {e:#}");
+            }
+            println!("UDP TPROXY v6 (:{port}): {}", if v6.is_ok() { "OK" } else { "FAILED" });
+            if let Err(e) = &v6 {
+                println!("  v6 error: {e:#}");
+            }
+            let _ = udp_tproxy::recv_tproxy;
         }
         Command::Info => {
             println!("kite-next v{}", env!("CARGO_PKG_VERSION"));
