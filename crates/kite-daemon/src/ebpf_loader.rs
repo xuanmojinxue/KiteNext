@@ -6,9 +6,10 @@ use arc_swap::ArcSwap;
 use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
 use aya::{Ebpf, Pod};
-use crate::config::PolicyConfig;
+use crate::config::{ControlConfig, PolicyConfig};
 use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
+use crate::uds_ctl::{CtlState, spawn_uds_server};
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
     TcpHandoverKey, uid_policy,
@@ -300,6 +301,7 @@ pub async fn run_m1_test(
     cgroup_path: &str,
     listen_port: u16,
     policy_cfg: &PolicyConfig,
+    control_cfg: &ControlConfig,
 ) -> Result<()> {
     let skip_uids = &policy_cfg.skip_uids;
     let pkgs = Arc::new(PackageMap::load_default());
@@ -396,6 +398,18 @@ pub async fn run_m1_test(
 
     let ebpf = Arc::new(Mutex::new(ebpf));
     let mut handles = Vec::new();
+    let uds_path = Path::new(&control_cfg.uds_path);
+    let ctl_state = Arc::new(CtlState {
+        policy: Arc::clone(&policy),
+        pkgs: Arc::clone(&pkgs),
+        epoch: std::sync::atomic::AtomicU32::new(1),
+        tcp_port: actual_port,
+        allowed_uids: control_cfg.allowed_uids.iter().copied().collect(),
+    });
+    match spawn_uds_server(uds_path, ctl_state).await {
+        Ok(h) => handles.push(h),
+        Err(e) => warn!(path = %uds_path.display(), error = %e, "UDS control server disabled"),
+    }
     for listener in std::iter::once(v4_listener).chain(v6_listener) {
         let ebpf = Arc::clone(&ebpf);
         let pkgs = Arc::clone(&pkgs);

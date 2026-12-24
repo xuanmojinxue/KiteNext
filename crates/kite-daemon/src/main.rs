@@ -3,6 +3,7 @@ mod ebpf_loader;
 mod pkg_map;
 mod policy;
 mod probe;
+mod uds_ctl;
 mod udp_tproxy;
 
 use anyhow::Result;
@@ -63,6 +64,15 @@ enum Command {
         /// UDP port to bind for verification.
         #[arg(long, default_value_t = 12347)]
         port: u16,
+    },
+    /// Send a JSON command to the daemon's Unix Domain Socket control plane.
+    Ctl {
+        /// UDS socket path.
+        #[arg(long, default_value = "/data/adb/kite-next/run/ctl.sock")]
+        sock: PathBuf,
+        /// Command JSON (default: status).
+        #[arg(default_value = "{\"cmd\":\"status\"}")]
+        cmd: String,
     },
     /// Print build version and ABI sizes.
     Info,
@@ -126,7 +136,15 @@ async fn main() -> Result<()> {
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
             let listen_port = if port != 12346 { port } else { cfg.listen.tcp_port };
-            ebpf_loader::run_m1_test(&bpf, &cg, listen_port, &cfg.policy).await?;
+            ebpf_loader::run_m1_test(&bpf, &cg, listen_port, &cfg.policy, &cfg.control).await?;
+        }
+        Command::Ctl { sock, cmd } => {
+            let line = match cmd.as_str() {
+                "status" => r#"{"cmd":"status"}"#,
+                other => other,
+            };
+            let resp = uds_ctl::send_command(&sock, line).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
         }
         Command::Detach { cgroup } => {
             let cg = cgroup
