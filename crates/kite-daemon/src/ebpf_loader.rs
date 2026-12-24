@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
 use aya::{Ebpf, Pod};
-use crate::config::{ControlConfig, PolicyConfig};
+use crate::config::{ControlConfig, PolicyConfig, ProxyConfig};
 use crate::net_watch::NetworkBus;
 use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
@@ -17,7 +17,7 @@ use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
     TcpHandoverKey, uid_policy,
 };
-use kite_proto::{DirectOutbound, Outbound, TargetAddr};
+use kite_proto::{DirectOutbound, Outbound, TargetAddr, hysteria2::Hysteria2Outbound};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -306,8 +306,22 @@ pub async fn run_m1_test(
     listen_port: u16,
     policy_cfg: &PolicyConfig,
     control_cfg: &ControlConfig,
+    proxy_cfg: &ProxyConfig,
 ) -> Result<()> {
     let skip_uids = &policy_cfg.skip_uids;
+    let proxy_outbound: Option<Arc<dyn Outbound>> = proxy_cfg.hysteria2.as_ref().map(|h| {
+        let sni = h.sni.clone().unwrap_or_else(|| h.server.clone());
+        info!(server = %h.server, port = h.port, insecure = h.insecure, obfs = h.obfs_password.is_some(), "configured Hysteria2 outbound");
+        Arc::new(Hysteria2Outbound::new(
+            "hy2",
+            h.server.clone(),
+            h.port,
+            sni,
+            h.password.clone(),
+            h.obfs_password.clone(),
+            h.insecure,
+        )) as Arc<dyn Outbound>
+    });
     let pkgs = Arc::new(PackageMap::load_default());
     let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
     let dns_cache = Arc::new(Mutex::new(AttributionCache::new(1)));
@@ -433,6 +447,7 @@ pub async fn run_m1_test(
         let pkgs = Arc::clone(&pkgs);
         let policy = Arc::clone(&policy);
         let dns_cache = Arc::clone(&dns_cache);
+        let proxy_outbound = proxy_outbound.clone();
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -441,6 +456,7 @@ pub async fn run_m1_test(
                         let pkgs = Arc::clone(&pkgs);
                         let policy = Arc::clone(&policy);
                         let dns_cache = Arc::clone(&dns_cache);
+                        let proxy_outbound = proxy_outbound.clone();
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
                             let meta = {
@@ -507,13 +523,29 @@ pub async fn run_m1_test(
                             if decision == RouteDecision::BlockBackground {
                                 return;
                             }
-                            let direct = DirectOutbound::default();
-                            match direct.connect_tcp(TargetAddr::Socket(target)).await {
+                            let use_proxy = matches!(
+                                decision,
+                                RouteDecision::Proxy
+                                    | RouteDecision::PinnedNode(_)
+                                    | RouteDecision::SafeSlowPath
+                            );
+                            let dial_target = match domain.clone() {
+                                Some(host) => TargetAddr::Domain(host, target.port()),
+                                None => TargetAddr::Socket(target),
+                            };
+                            let result = if use_proxy && let Some(ref ob) = proxy_outbound {
+                                ob.connect_tcp(dial_target).await
+                            } else {
+                                DirectOutbound::default()
+                                    .connect_tcp(TargetAddr::Socket(target))
+                                    .await
+                            };
+                            match result {
                                 Ok(mut outbound) => {
                                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                                 }
                                 Err(e) => {
-                                    debug!(%target, error = %e, "direct relay connect failed");
+                                    warn!(%target, ?decision, error = %format!("{e:#}"), "outbound connect failed");
                                 }
                             }
                         });

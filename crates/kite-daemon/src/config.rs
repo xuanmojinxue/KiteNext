@@ -15,6 +15,26 @@ pub struct KiteConfig {
     pub listen: ListenConfig,
     pub policy: PolicyConfig,
     pub control: ControlConfig,
+    pub proxy: ProxyConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub hysteria2: Option<Hysteria2Config>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Hysteria2Config {
+    pub server: String,
+    pub port: u16,
+    pub password: String,
+    #[serde(default)]
+    pub sni: Option<String>,
+    #[serde(default)]
+    pub obfs_password: Option<String>,
+    #[serde(default)]
+    pub insecure: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

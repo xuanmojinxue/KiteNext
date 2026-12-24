@@ -4,6 +4,7 @@
 //! no `libclang`). Protocol implementations (VLESS/Reality, Hysteria2, Trojan)
 //! and optional `utls-boring` fingerprints plug into [`Outbound`].
 
+pub mod hysteria2;
 pub mod trojan;
 pub mod vless;
 

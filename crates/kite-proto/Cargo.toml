@@ -7,9 +7,16 @@ authors.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+blake2 = "0.10"
+bytes = "1"
+h3 = "0.0.8"
+h3-quinn = "0.0.10"
+http = "1"
 libc.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rand = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["io-util", "net", "rt"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
