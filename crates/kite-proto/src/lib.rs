@@ -4,6 +4,7 @@
 //! no `libclang`). Protocol implementations (VLESS/Reality, Hysteria2, Trojan)
 //! and optional `utls-boring` fingerprints plug into [`Outbound`].
 
+pub mod group;
 pub mod hysteria2;
 pub mod trojan;
 pub mod vless;
@@ -41,6 +42,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Outbound: Send + Sync {
     fn name(&self) -> &str;
     fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>>;
+    /// Drop cached transport sessions (e.g. when `NetworkEpoch` changes).
+    fn reset_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Direct outbound with optional `SO_BINDTODEVICE` (for Dual-WAN selection).

@@ -145,6 +145,70 @@ pub async fn read_tcp_response<S: AsyncReadExt + Unpin>(s: &mut S) -> Result<()>
     Ok(())
 }
 
+/// Decoded Hysteria2 UDP datagram message (QUIC DATAGRAM frame payload).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Hy2UdpMessage {
+    pub session_id: u32,
+    pub packet_id: u16,
+    pub frag_id: u8,
+    pub frag_count: u8,
+    pub addr: String,
+    pub payload: Vec<u8>,
+}
+
+fn read_varint_slice(buf: &[u8]) -> Option<(u64, usize)> {
+    let first = *buf.first()?;
+    let len = 1usize << (first >> 6);
+    if buf.len() < len {
+        return None;
+    }
+    let mut val = (first & 0x3f) as u64;
+    for &b in &buf[1..len] {
+        val = (val << 8) | (b as u64);
+    }
+    Some((val, len))
+}
+
+/// Encode a single Hysteria2 UDP datagram (`session|pkt_id|frag_id|frag_cnt|addr_len|addr|data`).
+pub fn encode_udp_message(msg: &Hy2UdpMessage) -> Vec<u8> {
+    let mut out = Vec::with_capacity(16 + msg.addr.len() + msg.payload.len());
+    out.extend_from_slice(&msg.session_id.to_be_bytes());
+    out.extend_from_slice(&msg.packet_id.to_be_bytes());
+    out.push(msg.frag_id);
+    out.push(msg.frag_count);
+    encode_varint(msg.addr.len() as u64, &mut out);
+    out.extend_from_slice(msg.addr.as_bytes());
+    out.extend_from_slice(&msg.payload);
+    out
+}
+
+/// Decode a single Hysteria2 UDP datagram.
+pub fn decode_udp_message(buf: &[u8]) -> Option<Hy2UdpMessage> {
+    if buf.len() < 9 {
+        return None;
+    }
+    let session_id = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let packet_id = u16::from_be_bytes([buf[4], buf[5]]);
+    let frag_id = buf[6];
+    let frag_count = buf[7];
+    let (addr_len, used) = read_varint_slice(&buf[8..])?;
+    let addr_start = 8 + used;
+    let addr_end = addr_start.checked_add(addr_len as usize)?;
+    if addr_end > buf.len() {
+        return None;
+    }
+    let addr = std::str::from_utf8(&buf[addr_start..addr_end]).ok()?.to_string();
+    let payload = buf[addr_end..].to_vec();
+    Some(Hy2UdpMessage {
+        session_id,
+        packet_id,
+        frag_id,
+        frag_count,
+        addr,
+        payload,
+    })
+}
+
 /// `AsyncUdpSocket` wrapper applying optional Salamander obfuscation to QUIC packets.
 struct ObfsUdpSocket {
     inner: Arc<tokio::net::UdpSocket>,
@@ -437,11 +501,39 @@ impl Hysteria2Outbound {
         *guard = Some((endpoint, conn.clone(), send_req));
         Ok(conn)
     }
+
+    /// Send a single Hysteria2 UDP datagram over the active QUIC session.
+    pub async fn send_udp(&self, msg: &Hy2UdpMessage) -> Result<()> {
+        let conn = self.get_or_connect().await?;
+        let raw = encode_udp_message(msg);
+        conn.send_datagram(Bytes::from(raw))
+            .context("send Hy2 QUIC datagram")?;
+        Ok(())
+    }
+
+    /// Receive one Hysteria2 UDP datagram from the active QUIC session.
+    pub async fn recv_udp(&self) -> Result<Hy2UdpMessage> {
+        let conn = self.get_or_connect().await?;
+        let raw = conn
+            .read_datagram()
+            .await
+            .context("read Hy2 QUIC datagram")?;
+        decode_udp_message(&raw).context("malformed Hy2 UDP datagram")
+    }
 }
 
 impl Outbound for Hysteria2Outbound {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn reset_session(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut guard = self.conn.lock().await;
+            if let Some((_, conn, _)) = guard.take() {
+                conn.close(0u32.into(), b"network changed");
+            }
+        })
     }
 
     fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>> {
@@ -494,5 +586,20 @@ mod tests {
         let err_resp = b"\x01\x04nope\x00";
         let mut c = std::io::Cursor::new(&err_resp[..]);
         assert!(read_tcp_response(&mut c).await.is_err());
+    }
+
+    #[test]
+    fn hy2_udp_message_roundtrip_is_exact() {
+        let orig = Hy2UdpMessage {
+            session_id: 0x1234_5678,
+            packet_id: 42,
+            frag_id: 0,
+            frag_count: 1,
+            addr: "1.1.1.1:53".into(),
+            payload: b"\xaa\xbb\xcc\xdd".to_vec(),
+        };
+        let encoded = encode_udp_message(&orig);
+        let decoded = decode_udp_message(&encoded).unwrap();
+        assert_eq!(decoded, orig);
     }
 }

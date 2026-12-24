@@ -4,6 +4,7 @@ mod net_watch;
 mod pkg_map;
 mod policy;
 mod probe;
+mod rules;
 mod sniffer;
 mod uds_ctl;
 mod udp_tproxy;

@@ -10,6 +10,7 @@ use crate::config::{ControlConfig, PolicyConfig, ProxyConfig};
 use crate::net_watch::NetworkBus;
 use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
+use crate::rules::{DomainMatch, DomainRules};
 use crate::sniffer::sniff_domain;
 use crate::uds_ctl::{CtlState, spawn_uds_server};
 use kite_dns::AttributionCache;
@@ -17,7 +18,7 @@ use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
     TcpHandoverKey, uid_policy,
 };
-use kite_proto::{DirectOutbound, Outbound, TargetAddr, hysteria2::Hysteria2Outbound};
+use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup, hysteria2::Hysteria2Outbound};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
@@ -309,31 +310,50 @@ pub async fn run_m1_test(
     proxy_cfg: &ProxyConfig,
 ) -> Result<()> {
     let skip_uids = &policy_cfg.skip_uids;
-    let proxy_outbound: Option<Arc<dyn Outbound>> = proxy_cfg.hysteria2.as_ref().map(|h| {
+    let domain_rules = Arc::new(DomainRules::build(
+        &policy_cfg.direct_domains,
+        &policy_cfg.proxy_domains,
+        policy_cfg.direct_cn_defaults,
+    ));
+    let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();
+    for (idx, h) in proxy_cfg
+        .hysteria2
+        .iter()
+        .chain(proxy_cfg.hysteria2_nodes.iter())
+        .enumerate()
+    {
+        let name = h.name.clone().unwrap_or_else(|| format!("hy2-{idx}"));
         let sni = h.sni.clone().unwrap_or_else(|| h.server.clone());
-        info!(server = %h.server, port = h.port, insecure = h.insecure, obfs = h.obfs_password.is_some(), "configured Hysteria2 outbound");
-        Arc::new(Hysteria2Outbound::new(
-            "hy2",
+        info!(node = %name, server = %h.server, port = h.port, insecure = h.insecure, obfs = h.obfs_password.is_some(), "configured Hysteria2 node");
+        hy2_nodes.push(Arc::new(Hysteria2Outbound::new(
+            name,
             h.server.clone(),
             h.port,
             sni,
             h.password.clone(),
             h.obfs_password.clone(),
             h.insecure,
-        )) as Arc<dyn Outbound>
-    });
+        )));
+    }
+    let node_group = (!hy2_nodes.is_empty()).then(|| Arc::new(NodeGroup::new("auto", hy2_nodes)));
     let pkgs = Arc::new(PackageMap::load_default());
     let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
     let dns_cache = Arc::new(Mutex::new(AttributionCache::new(1)));
     let (net_bus, mut net_rx) = NetworkBus::new();
     let net_watcher = net_bus.spawn_netlink_watcher();
     let cache_for_net = Arc::clone(&dns_cache);
+    let group_for_net = node_group.clone();
     let net_react = tokio::spawn(async move {
         while net_rx.changed().await.is_ok() {
             let ev = net_rx.borrow_and_update().clone();
-            let mut cache = cache_for_net.lock().await;
-            cache.bump_epoch(ev.epoch as u32);
-            info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated dynamic DNS cache");
+            {
+                let mut cache = cache_for_net.lock().await;
+                cache.bump_epoch(ev.epoch as u32);
+            }
+            if let Some(ref g) = group_for_net {
+                g.drain_all().await;
+            }
+            info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated DNS cache and drained node sessions");
         }
     });
     info!(
@@ -447,7 +467,8 @@ pub async fn run_m1_test(
         let pkgs = Arc::clone(&pkgs);
         let policy = Arc::clone(&policy);
         let dns_cache = Arc::clone(&dns_cache);
-        let proxy_outbound = proxy_outbound.clone();
+        let node_group = node_group.clone();
+        let domain_rules = Arc::clone(&domain_rules);
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -456,7 +477,8 @@ pub async fn run_m1_test(
                         let pkgs = Arc::clone(&pkgs);
                         let policy = Arc::clone(&policy);
                         let dns_cache = Arc::clone(&dns_cache);
-                        let proxy_outbound = proxy_outbound.clone();
+                        let node_group = node_group.clone();
+                        let domain_rules = Arc::clone(&domain_rules);
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
                             let meta = {
@@ -510,6 +532,16 @@ pub async fn run_m1_test(
                                 None
                             };
                             let domain = sniffed.or(cached_domain);
+                            let domain_match = domain
+                                .as_deref()
+                                .map(|d| domain_rules.match_domain(d))
+                                .unwrap_or(DomainMatch::Unmatched);
+                            let use_proxy = match (decision.clone(), domain_match) {
+                                (RouteDecision::Direct | RouteDecision::BlockBackground, _) => false,
+                                (RouteDecision::Proxy | RouteDecision::PinnedNode(_), _) => true,
+                                (RouteDecision::SafeSlowPath, DomainMatch::Direct) => false,
+                                (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
+                            };
                             info!(
                                 %peer,
                                 %target,
@@ -517,23 +549,24 @@ pub async fn run_m1_test(
                                 pkg = pkg.unwrap_or("<unknown>"),
                                 domain = domain.as_deref().unwrap_or("<none>"),
                                 ?decision,
+                                ?domain_match,
+                                use_proxy,
                                 cookie = meta.sock_cookie,
                                 "TCP handover OK"
                             );
                             if decision == RouteDecision::BlockBackground {
                                 return;
                             }
-                            let use_proxy = matches!(
-                                decision,
-                                RouteDecision::Proxy
-                                    | RouteDecision::PinnedNode(_)
-                                    | RouteDecision::SafeSlowPath
-                            );
                             let dial_target = match domain.clone() {
                                 Some(host) => TargetAddr::Domain(host, target.port()),
                                 None => TargetAddr::Socket(target),
                             };
-                            let result = if use_proxy && let Some(ref ob) = proxy_outbound {
+                            let selected = if use_proxy {
+                                node_group.as_ref().and_then(|g| g.select_best())
+                            } else {
+                                None
+                            };
+                            let result = if let Some(ob) = selected {
                                 ob.connect_tcp(dial_target).await
                             } else {
                                 DirectOutbound::default()

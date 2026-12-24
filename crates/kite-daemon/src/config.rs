@@ -22,10 +22,13 @@ pub struct KiteConfig {
 #[serde(default)]
 pub struct ProxyConfig {
     pub hysteria2: Option<Hysteria2Config>,
+    pub hysteria2_nodes: Vec<Hysteria2Config>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Hysteria2Config {
+    #[serde(default)]
+    pub name: Option<String>,
     pub server: String,
     pub port: u16,
     pub password: String,
@@ -73,6 +76,12 @@ pub struct PolicyConfig {
     pub background_block_packages: Vec<String>,
     /// Additional unambiguous static IPv4/IPv6 CIDRs allowed in `DirectMap`.
     pub direct_cidrs: Vec<String>,
+    /// Domestic domain suffixes routed directly (never overrides `proxy_domains`).
+    pub direct_domains: Vec<String>,
+    /// Domain suffixes forced through proxy (beats `direct_domains`).
+    pub proxy_domains: Vec<String>,
+    /// Include compact built-in CN direct suffixes (`.cn`, `.qq.com`, `.baidu.com`, ...).
+    pub direct_cn_defaults: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
