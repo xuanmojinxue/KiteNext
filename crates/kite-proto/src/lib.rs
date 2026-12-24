@@ -6,6 +6,7 @@
 
 pub mod group;
 pub mod hysteria2;
+pub mod reality;
 pub mod trojan;
 pub mod vless;
 

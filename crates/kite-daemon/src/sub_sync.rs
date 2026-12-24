@@ -2,7 +2,7 @@
 //! pure-Rust HTTPS subscription sync (`tokio` + `tokio-rustls`, zero `reqwest`).
 
 use crate::config::KiteConfig;
-use crate::sub::parse_subscription_hysteria2;
+use crate::sub::{parse_subscription_hysteria2, parse_subscription_vless_reality};
 use anyhow::{Context, Result};
 use std::fs::{self, Permissions};
 use std::io::Write;
@@ -152,7 +152,11 @@ fn decode_chunked(body: &str) -> String {
 pub async fn sync_subscription_to_file(url: &str, out_path: &Path) -> Result<usize> {
     let body = fetch_https_body(url).await?;
     let nodes = parse_subscription_hysteria2(&body)?;
-    anyhow::ensure!(!nodes.is_empty(), "subscription contained 0 Hysteria2 nodes");
+    let reality_nodes = parse_subscription_vless_reality(&body)?;
+    anyhow::ensure!(
+        !nodes.is_empty() || !reality_nodes.is_empty(),
+        "subscription contained 0 Hysteria2 / VLESS Reality nodes"
+    );
 
     let mut cfg = if out_path.exists() {
         KiteConfig::load(out_path)?
@@ -161,7 +165,8 @@ pub async fn sync_subscription_to_file(url: &str, out_path: &Path) -> Result<usi
     };
     cfg.proxy.hysteria2 = None;
     cfg.proxy.hysteria2_nodes = nodes;
-    let count = cfg.proxy.hysteria2_nodes.len();
+    cfg.proxy.vless_reality_nodes = reality_nodes;
+    let count = cfg.proxy.hysteria2_nodes.len() + cfg.proxy.vless_reality_nodes.len();
 
     let rendered = toml::to_string_pretty(&cfg).context("serialize updated TOML config")?;
     if let Some(parent) = out_path.parent() {

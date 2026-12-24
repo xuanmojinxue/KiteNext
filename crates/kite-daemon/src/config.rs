@@ -23,6 +23,24 @@ pub struct KiteConfig {
 pub struct ProxyConfig {
     pub hysteria2: Option<Hysteria2Config>,
     pub hysteria2_nodes: Vec<Hysteria2Config>,
+    pub vless_reality_nodes: Vec<VlessRealityConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VlessRealityConfig {
+    #[serde(default)]
+    pub name: Option<String>,
+    pub server: String,
+    pub port: u16,
+    pub uuid: String,
+    pub sni: String,
+    pub pbk: String,
+    #[serde(default)]
+    pub sid: String,
+    #[serde(default)]
+    pub flow: Option<String>,
+    #[serde(default)]
+    pub fp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

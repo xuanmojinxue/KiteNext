@@ -3,7 +3,7 @@
 //! Decodes raw newline-delimited URIs or standard base64-encoded subscription
 //! bodies into typed [`Hysteria2Config`] entries without echoing credentials.
 
-use crate::config::Hysteria2Config;
+use crate::config::{Hysteria2Config, VlessRealityConfig};
 use anyhow::Result;
 
 /// Decode a base64 string (standard alphabet, with or without padding) into UTF-8.
@@ -148,6 +148,89 @@ pub fn parse_hysteria2_uri(uri: &str) -> Option<Hysteria2Config> {
         obfs_password: final_obfs_pw,
         insecure,
     })
+}
+
+/// Parse a single `vless://` share link with `security=reality` into [`VlessRealityConfig`].
+pub fn parse_vless_reality_uri(uri: &str) -> Option<VlessRealityConfig> {
+    let rest = uri.trim().strip_prefix("vless://")?;
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(percent_decode(f))),
+        None => (rest, None),
+    };
+    let (authority, query) = match before_frag.split_once('?') {
+        Some((a, q)) => (a, q),
+        None => (before_frag, ""),
+    };
+    let authority = authority.split('/').next().unwrap_or(authority);
+    let (user_raw, hostport) = authority.rsplit_once('@')?;
+    let uuid = percent_decode(user_raw);
+
+    let (server, port) = if let Some(v6_rest) = hostport.strip_prefix('[') {
+        let (addr, after) = v6_rest.split_once(']')?;
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(443);
+        (addr.to_string(), port)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_string(), p.parse::<u16>().ok().unwrap_or(443))
+    } else {
+        (hostport.to_string(), 443)
+    };
+    if server.is_empty() || uuid.is_empty() {
+        return None;
+    }
+
+    let mut security = String::new();
+    let mut sni = None;
+    let mut pbk = None;
+    let mut sid = String::new();
+    let mut flow = None;
+    let mut fp = None;
+
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let val = percent_decode(v);
+        match k {
+            "security" => security = val.to_ascii_lowercase(),
+            "sni" | "servername" if !val.is_empty() && sni.is_none() => sni = Some(val),
+            "pbk" if !val.is_empty() => pbk = Some(val),
+            "sid" => sid = val,
+            "flow" if !val.is_empty() => flow = Some(val),
+            "fp" if !val.is_empty() => fp = Some(val),
+            _ => {}
+        }
+    }
+    if security != "reality" {
+        return None;
+    }
+    let pbk = pbk?;
+    let sni = sni.unwrap_or_else(|| server.clone());
+    Some(VlessRealityConfig {
+        name: frag.filter(|s| !s.is_empty()),
+        server,
+        port,
+        uuid,
+        sni,
+        pbk,
+        sid,
+        flow,
+        fp,
+    })
+}
+
+/// Parse all `vless://` (`security=reality`) nodes from a raw or base64 subscription body.
+pub fn parse_subscription_vless_reality(body: &str) -> Result<Vec<VlessRealityConfig>> {
+    let trimmed = body.trim();
+    let decoded = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        try_decode_base64(trimmed).unwrap_or_else(|| trimmed.to_string())
+    };
+    Ok(decoded
+        .lines()
+        .filter_map(parse_vless_reality_uri)
+        .collect())
 }
 
 /// Parse all `hysteria2://` / `hy2://` nodes from a raw or base64 subscription body.
