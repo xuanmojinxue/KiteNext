@@ -1,8 +1,10 @@
 mod config;
 mod ebpf_loader;
+mod net_watch;
 mod pkg_map;
 mod policy;
 mod probe;
+mod sniffer;
 mod uds_ctl;
 mod udp_tproxy;
 

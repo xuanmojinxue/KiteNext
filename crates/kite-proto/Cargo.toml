@@ -8,4 +8,5 @@ authors.workspace = true
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
+sha2 = "0.10"
 tokio = { version = "1", features = ["io-util", "net", "rt"] }

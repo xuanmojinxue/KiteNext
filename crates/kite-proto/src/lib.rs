@@ -4,6 +4,8 @@
 //! no `libclang`). Protocol implementations (VLESS/Reality, Hysteria2, Trojan)
 //! and optional `utls-boring` fingerprints plug into [`Outbound`].
 
+pub mod trojan;
+
 use anyhow::{Context, Result};
 use std::future::Future;
 use std::net::SocketAddr;
