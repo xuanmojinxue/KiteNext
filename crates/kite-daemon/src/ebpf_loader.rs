@@ -352,9 +352,24 @@ pub async fn run_m1_test(
             }
             if let Some(ref g) = group_for_net {
                 g.drain_all().await;
+                let probe_target = TargetAddr::Domain("www.google.com".into(), 443);
+                let ranked = g.probe_all(probe_target, std::time::Duration::from_secs(5)).await;
+                if let Some((best, Some(rtt))) = ranked.first() {
+                    info!(node = %best, rtt_ms = rtt.as_millis() as u64, "re-selected fastest node after NetworkEpoch change");
+                }
             }
             info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated DNS cache and drained node sessions");
         }
+    });
+    // M5.3: Kick off one non-blocking startup probe so the fastest healthy node is picked immediately.
+    let startup_probe = node_group.clone().map(|g| {
+        tokio::spawn(async move {
+            let target = TargetAddr::Domain("www.google.com".into(), 443);
+            let ranked = g.probe_all(target, std::time::Duration::from_secs(5)).await;
+            if let Some((best, Some(rtt))) = ranked.first() {
+                info!(node = %best, rtt_ms = rtt.as_millis() as u64, "startup probe selected fastest healthy node");
+            }
+        })
     });
     info!(
         packages = pkgs.len(),
@@ -409,6 +424,15 @@ pub async fn run_m1_test(
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
     upgrade_legacy_cgroup_hooks(&cgroup_file);
 
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let (kmaj, kmin) = crate::probe::parse_kernel_version(release.trim());
+    if (kmaj, kmin) < (5, 7) {
+        warn!(
+            kernel = release.trim(),
+            "Linux < 5.7 lacks cgroup BPF_LINK auto-detach; run `kite-next detach` after any kill -9"
+        );
+    }
+
     // Attach connect4, connect6, sock_ops — aya automatically prefers BPF_LINK
     // on Linux 5.7+ and falls back to BPF_PROG_ATTACH on older kernels (5.4).
     let attach_mode = CgroupAttachMode::Single;
@@ -450,6 +474,9 @@ pub async fn run_m1_test(
     let mut handles = Vec::new();
     handles.push(net_watcher);
     handles.push(net_react);
+    if let Some(sp) = startup_probe {
+        handles.push(sp);
+    }
     let uds_path = Path::new(&control_cfg.uds_path);
     let ctl_state = Arc::new(CtlState {
         policy: Arc::clone(&policy),

@@ -38,9 +38,9 @@
 
 ## 待完成：M5 · 日常主力化收尾
 
-- [ ] **M5.1 自旁路与启动自愈**：Linux 5.7+ 用 `kite_pid` 精确自旁路（去掉 `uid == 0` 临时假设），Linux 5.4 用独立旁路；启动前自动检查/清理残留 hook
-- [ ] **M5.2 订阅自动同步（`kite-next sync-sub`）**：纯 Rust HTTPS 拉取订阅 → 解析 → 原子写回配置并触发 `reload`（接上 `sub_sync` 定时调度）
-- [ ] **M5.3 守护进程自动选路**：启动时及切网后按需触发 `NodeGroup::probe_all`，自动切到最快健康节点（息屏暂停测速）
+- [ ] **M5.1 自旁路与启动自愈**：已加 Linux < 5.7 启动告警与 `detach` 恢复；待补 5.7+ `kite_pid` 精确自旁路（去掉 `uid == 0` 临时假设）
+- [x] **M5.2 订阅自动同步（`kite-next sync-sub`）**：纯 Rust HTTPS 拉取 → 解析 → 原子 `0600` 写回并保留现有 `[listen]`/`[policy]`/`[control]`
+- [x] **M5.3 守护进程自动选路**：启动时及真实 `NetworkEpoch` 变化后自动触发 `NodeGroup::probe_all`，切换最快健康节点
 - [ ] **M5.4 UDP `TPROXY` 全链路转发**：把 `udp_tproxy` 接收到的数据报接到 `Hysteria2Outbound::send_udp`/`recv_udp`（覆盖 QUIC / DNS / 游戏）
 - [ ] **M5.5 完整国内规则集**：支持加载紧凑二进制 / `geosite`/`geoip` 国内规则（替代当前精简内置后缀表）
 - [ ] **M5.6 `GhostPlane` 接入**：新增可选 `KiteNextClient`（走 UDS），与旧 `KiteCore` 并存切换

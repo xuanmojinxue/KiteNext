@@ -91,6 +91,15 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
+    /// Fetch an HTTPS subscription and atomically update Hysteria2 nodes in a TOML config.
+    SyncSub {
+        /// HTTPS subscription URL.
+        #[arg(long)]
+        url: String,
+        /// Target TOML config file (preserves [listen]/[policy]/[control]).
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Print build version and ABI sizes.
     Info,
 }
@@ -244,6 +253,10 @@ async fn main() -> Result<()> {
                     None => println!("  {name:<24} TIMEOUT/FAIL"),
                 }
             }
+        }
+        Command::SyncSub { url, out } => {
+            let count = sub_sync::sync_subscription_to_file(&url, &out).await?;
+            println!("synced {count} Hysteria2 node(s) into {}", out.display());
         }
         Command::Info => {
             println!("kite-next v{}", env!("CARGO_PKG_VERSION"));
