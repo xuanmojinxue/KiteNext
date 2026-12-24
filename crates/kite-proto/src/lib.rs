@@ -5,6 +5,7 @@
 //! and optional `utls-boring` fingerprints plug into [`Outbound`].
 
 pub mod trojan;
+pub mod vless;
 
 use anyhow::{Context, Result};
 use std::future::Future;
