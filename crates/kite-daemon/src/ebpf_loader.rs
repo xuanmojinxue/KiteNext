@@ -1,7 +1,7 @@
 //! M1 eBPF loader, targeted Android `netd` legacy hook upgrade, Fail-Safe
 //! attachment guard, and TCP `ORIG_DST_TCP` handover verification relay.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, MapData, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
@@ -44,7 +44,19 @@ const BPF_PROG_QUERY: libc::c_long = 16;
 const BPF_PROG_ATTACH: libc::c_long = 8;
 const BPF_PROG_DETACH: libc::c_long = 9;
 const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
+
+const DEFAULT_PROG_STATE_PATH: &str = "/data/adb/kite-next/run/prog_ids.txt";
+const KITE_PROG_NAMES: [&str; 3] = ["kite_connect4", "kite_connect6", "kite_sock_ops"];
+
+#[repr(C)]
+struct BpfAttrGetInfo {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+    _pad: [u8; 112],
+}
 
 #[repr(transparent)]
 #[derive(Clone, Copy)]
@@ -111,13 +123,105 @@ fn bpf_syscall<T>(cmd: libc::c_long, attr: &mut T) -> Result<i64> {
     }
 }
 
-/// Detach all programs from KiteNext's 3 M1 cgroup hooks (`connect4`,
-/// `connect6`, `sock_ops`). Used as Fail-Safe recovery after `kill -9` on
-/// kernels older than Linux 5.7 (which lack auto-detaching cgroup `BPF_LINK`).
+fn prog_info_name_and_id(fd: &OwnedFd) -> Result<(u32, String)> {
+    let mut buf = [0u8; 256];
+    let mut attr: BpfAttrGetInfo = unsafe { std::mem::zeroed() };
+    attr.bpf_fd = fd.as_raw_fd() as u32;
+    attr.info_len = buf.len() as u32;
+    attr.info = buf.as_mut_ptr() as u64;
+    bpf_syscall(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    let id = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
+    // Linux UAPI `struct bpf_prog_info`: `name[16]` starts at byte offset 64.
+    let raw_name = &buf[64..80];
+    let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
+    let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
+    Ok((id, name))
+}
+
+fn is_kite_prog_name(name: &str) -> bool {
+    KITE_PROG_NAMES.contains(&name)
+}
+
+fn query_cgroup_progs(cgroup_fd: u32, attach_type: u32) -> Result<(Vec<u32>, u32)> {
+    let mut cap = 16usize;
+    loop {
+        let mut ids = vec![0u32; cap];
+        let mut qattr: BpfAttrQuery = unsafe { std::mem::zeroed() };
+        qattr.target_fd = cgroup_fd;
+        qattr.attach_type = attach_type;
+        qattr.prog_cnt = ids.len() as u32;
+        qattr.prog_ids = ids.as_mut_ptr() as u64;
+        bpf_syscall(BPF_PROG_QUERY, &mut qattr)?;
+        let needed = qattr.prog_cnt as usize;
+        if needed > cap && cap < 256 {
+            cap = needed.next_power_of_two().min(256);
+            continue;
+        }
+        ids.truncate(needed.min(ids.len()));
+        return Ok((ids, qattr.attach_flags));
+    }
+}
+
+fn prog_state_path(uds_path: &Path) -> std::path::PathBuf {
+    uds_path
+        .parent()
+        .map(|p| p.join("prog_ids.txt"))
+        .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_PROG_STATE_PATH))
+}
+
+fn save_owned_prog_ids(path: &Path, ids: &[(String, u32)]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut body = String::new();
+    for (name, id) in ids {
+        body.push_str(&format!("{id} {name}\n"));
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn load_owned_prog_ids(path: &Path) -> Option<std::collections::HashSet<u32>> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut set = std::collections::HashSet::new();
+    for line in content.lines() {
+        if let Some(id_s) = line.split_whitespace().next()
+            && let Ok(id) = id_s.parse::<u32>()
+        {
+            set.insert(id);
+        }
+    }
+    (!set.is_empty()).then_some(set)
+}
+
+fn detach_prog_fd(cgroup_fd: u32, fd: &OwnedFd, attach_type: u32) -> Result<()> {
+    let mut dattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
+    dattr.target_fd = cgroup_fd;
+    dattr.attach_bpf_fd = fd.as_raw_fd() as u32;
+    dattr.attach_type = attach_type;
+    bpf_syscall(BPF_PROG_DETACH, &mut dattr).map(|_| ())
+}
+
+fn attach_prog_fd(cgroup_fd: u32, fd: &OwnedFd, attach_type: u32, flags: u32) -> Result<()> {
+    let mut aattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
+    aattr.target_fd = cgroup_fd;
+    aattr.attach_bpf_fd = fd.as_raw_fd() as u32;
+    aattr.attach_type = attach_type;
+    aattr.attach_flags = flags;
+    bpf_syscall(BPF_PROG_ATTACH, &mut aattr).map(|_| ())
+}
+
+/// Detach ONLY KiteNext-owned BPF programs from the 3 M1 cgroup hooks
+/// (`connect4`, `connect6`, `sock_ops`). Foreign programs (e.g. Android `netd`)
+/// are strictly untouched.
 pub fn detach_m1_hooks(cgroup_path: &str) -> Result<()> {
     let cgroup_file =
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
     let cgroup_fd = cgroup_file.as_raw_fd() as u32;
+    let state_path = Path::new(DEFAULT_PROG_STATE_PATH);
+    let saved_ids = load_owned_prog_ids(state_path);
     let hooks = [
         ("connect4", BPF_CGROUP_INET4_CONNECT),
         ("connect6", BPF_CGROUP_INET6_CONNECT),
@@ -125,40 +229,52 @@ pub fn detach_m1_hooks(cgroup_path: &str) -> Result<()> {
     ];
 
     for (name, attach_type) in hooks {
-        let mut prog_ids = [0u32; 16];
-        let mut qattr: BpfAttrQuery = unsafe { std::mem::zeroed() };
-        qattr.target_fd = cgroup_fd;
-        qattr.attach_type = attach_type;
-        qattr.prog_cnt = prog_ids.len() as u32;
-        qattr.prog_ids = prog_ids.as_mut_ptr() as u64;
-        if let Err(e) = bpf_syscall(BPF_PROG_QUERY, &mut qattr) {
-            warn!(hook = name, error = %e, "query failed");
-            continue;
-        }
-        let count = (qattr.prog_cnt as usize).min(prog_ids.len());
-        for &id in &prog_ids[..count] {
+        let (prog_ids, _) = match query_cgroup_progs(cgroup_fd, attach_type) {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(hook = name, error = %e, "query failed");
+                continue;
+            }
+        };
+        for id in prog_ids {
             let mut gattr: BpfAttrGetId = unsafe { std::mem::zeroed() };
             gattr.id = id;
-            if let Ok(fd) = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr) {
-                let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-                let mut dattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
-                dattr.target_fd = cgroup_fd;
-                dattr.attach_bpf_fd = owned.as_raw_fd() as u32;
-                dattr.attach_type = attach_type;
-                match bpf_syscall(BPF_PROG_DETACH, &mut dattr) {
-                    Ok(_) => info!(hook = name, prog_id = id, "detached"),
-                    Err(e) => warn!(hook = name, prog_id = id, error = %e, "detach failed"),
-                }
+            let Ok(fd) = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr) else {
+                warn!(hook = name, prog_id = id, "cannot inspect prog FD; skipping");
+                continue;
+            };
+            let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+            let Ok((info_id, prog_name)) = prog_info_name_and_id(&owned) else {
+                warn!(hook = name, prog_id = id, "cannot read bpf_prog_info; refusing to detach");
+                continue;
+            };
+            let name_ok = is_kite_prog_name(&prog_name);
+            let id_ok = saved_ids.as_ref().is_none_or(|s| s.contains(&info_id));
+            if !name_ok || !id_ok {
+                info!(
+                    hook = name,
+                    prog_id = info_id,
+                    prog_name = %prog_name,
+                    "skipping non-KiteNext BPF program"
+                );
+                continue;
+            }
+            match detach_prog_fd(cgroup_fd, &owned, attach_type) {
+                Ok(_) => info!(hook = name, prog_id = info_id, prog_name = %prog_name, "detached KiteNext program"),
+                Err(e) => warn!(hook = name, prog_id = info_id, error = %e, "detach failed"),
             }
         }
+    }
+    if saved_ids.is_some() {
+        let _ = std::fs::remove_file(state_path);
     }
     Ok(())
 }
 
-/// Upgrade ONLY the 3 cgroup attach types KiteNext M1 uses (`connect4`,
-/// `connect6`, `sock_ops`) from legacy single-prog (`attach_flags == 0`) to
-/// `BPF_F_ALLOW_MULTI`. Never touches `bind4/6`, `sock_release`, etc.
-fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) {
+/// Transactional upgrade of ONLY `connect4`, `connect6`, `sock_ops` from
+/// legacy single-prog (`attach_flags == 0`) to `BPF_F_ALLOW_MULTI`.
+/// Rolls back to original state if any detach, reattach, or post-query check fails.
+fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) -> Result<()> {
     let cgroup_fd = cgroup_file.as_raw_fd() as u32;
     let hooks = [
         ("connect4", BPF_CGROUP_INET4_CONNECT),
@@ -167,65 +283,93 @@ fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) {
     ];
 
     for (name, attach_type) in hooks {
-        let mut prog_ids = [0u32; 16];
-        let mut qattr: BpfAttrQuery = unsafe { std::mem::zeroed() };
-        qattr.target_fd = cgroup_fd;
-        qattr.attach_type = attach_type;
-        qattr.prog_cnt = prog_ids.len() as u32;
-        qattr.prog_ids = prog_ids.as_mut_ptr() as u64;
-        if bpf_syscall(BPF_PROG_QUERY, &mut qattr).is_err() {
-            continue;
-        }
-        let count = (qattr.prog_cnt as usize).min(prog_ids.len());
-        let flags = qattr.attach_flags;
+        let (prog_ids, flags) = match query_cgroup_progs(cgroup_fd, attach_type) {
+            Ok(res) => res,
+            Err(e) => {
+                warn!(hook = name, error = %e, "query failed during legacy upgrade check");
+                continue;
+            }
+        };
+        let count = prog_ids.len();
         if count == 0 || (flags & BPF_F_ALLOW_MULTI) != 0 {
             continue;
         }
 
         let mut fds: Vec<(u32, OwnedFd)> = Vec::with_capacity(count);
-        for &id in &prog_ids[..count] {
+        for id in prog_ids {
             let mut gattr: BpfAttrGetId = unsafe { std::mem::zeroed() };
             gattr.id = id;
-            if let Ok(fd) = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr) {
-                fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
-            }
-        }
-        if fds.len() != count {
-            warn!(
-                hook = name,
-                expected = count,
-                got = fds.len(),
-                "cannot hold all legacy prog FDs; skipping upgrade to avoid dropping netd hooks"
-            );
-            continue;
+            let fd = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr).with_context(|| {
+                format!("hold FD for legacy {name} prog_id={id}; aborting upgrade safely")
+            })?;
+            fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
         }
 
-        // Detach and immediately re-attach with BPF_F_ALLOW_MULTI.
-        for (id, fd) in &fds {
-            let mut dattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
-            dattr.target_fd = cgroup_fd;
-            dattr.attach_bpf_fd = fd.as_raw_fd() as u32;
-            dattr.attach_type = attach_type;
-            if let Err(e) = bpf_syscall(BPF_PROG_DETACH, &mut dattr) {
-                warn!(hook = name, prog_id = id, error = %e, "detach legacy hook failed");
+        // Phase 1: detach original legacy programs, tracking every detached item.
+        let mut detached: Vec<usize> = Vec::with_capacity(count);
+        for (idx, (id, fd)) in fds.iter().enumerate() {
+            if let Err(e) = detach_prog_fd(cgroup_fd, fd, attach_type) {
+                warn!(hook = name, prog_id = id, error = %e, "detach legacy hook failed; rolling back");
+                for &d_idx in &detached {
+                    let (rid, rfd) = &fds[d_idx];
+                    if let Err(re) = attach_prog_fd(cgroup_fd, rfd, attach_type, flags) {
+                        warn!(hook = name, prog_id = rid, error = %re, "rollback reattach failed");
+                    }
+                }
+                bail!("legacy upgrade aborted on hook {name} during detach of prog_id={id}: {e}");
             }
+            detached.push(idx);
         }
-        for (id, fd) in &fds {
-            let mut aattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
-            aattr.target_fd = cgroup_fd;
-            aattr.attach_bpf_fd = fd.as_raw_fd() as u32;
-            aattr.attach_type = attach_type;
-            aattr.attach_flags = BPF_F_ALLOW_MULTI;
-            if let Err(e) = bpf_syscall(BPF_PROG_ATTACH, &mut aattr) {
-                warn!(hook = name, prog_id = id, error = %e, "reattach with ALLOW_MULTI failed");
+
+        // Phase 2: re-attach ALL programs in original order with BPF_F_ALLOW_MULTI.
+        let mut reattached_multi: Vec<usize> = Vec::with_capacity(count);
+        let mut reattach_err: Option<(u32, anyhow::Error)> = None;
+        for (idx, (id, fd)) in fds.iter().enumerate() {
+            if let Err(e) = attach_prog_fd(cgroup_fd, fd, attach_type, BPF_F_ALLOW_MULTI) {
+                reattach_err = Some((*id, e));
+                break;
             }
+            reattached_multi.push(idx);
         }
+
+        // Phase 3: verify post-upgrade state.
+        let verified = if reattach_err.is_none() {
+            match query_cgroup_progs(cgroup_fd, attach_type) {
+                Ok((post_ids, post_flags)) => {
+                    post_ids.len() == count && (post_flags & BPF_F_ALLOW_MULTI) != 0
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        if !verified {
+            warn!(hook = name, "ALLOW_MULTI upgrade failed verification; rolling back original hooks");
+            for &r_idx in reattached_multi.iter().rev() {
+                let (rid, rfd) = &fds[r_idx];
+                if let Err(e) = detach_prog_fd(cgroup_fd, rfd, attach_type) {
+                    warn!(hook = name, prog_id = rid, error = %e, "rollback detach failed");
+                }
+            }
+            for (rid, rfd) in &fds {
+                if let Err(e) = attach_prog_fd(cgroup_fd, rfd, attach_type, flags) {
+                    warn!(hook = name, prog_id = rid, error = %e, "rollback restore failed");
+                }
+            }
+            if let Some((fid, e)) = reattach_err {
+                bail!("legacy upgrade rolled back on hook {name} (prog_id={fid}): {e}");
+            }
+            bail!("legacy upgrade rolled back on hook {name}: post-upgrade query mismatch");
+        }
+
         info!(
             hook = name,
             upgraded = fds.len(),
-            "upgraded Android netd legacy cgroup hook to BPF_F_ALLOW_MULTI"
+            "upgraded Android netd legacy cgroup hook to BPF_F_ALLOW_MULTI (verified)"
         );
     }
+    Ok(())
 }
 
 fn seed_static_direct_maps(ebpf: &mut Ebpf, policy_cfg: &PolicyConfig) -> Result<()> {
@@ -402,6 +546,7 @@ pub async fn run_m1_test(
     bpf_path: &Path,
     cgroup_path: &str,
     listen_port: u16,
+    udp_port: u16,
     policy_cfg: &PolicyConfig,
     control_cfg: &ControlConfig,
     proxy_cfg: &ProxyConfig,
@@ -538,7 +683,7 @@ pub async fn run_m1_test(
     let params = PodParams(KiteParams {
         kite_pid: std::process::id(),
         tcp_proxy_port: actual_port,
-        udp_tproxy_port: 0,
+        udp_tproxy_port: udp_port,
         bypass_mark: DEFAULT_BYPASS_MARK,
         enabled: 1,
         policy_epoch: 1,
@@ -563,7 +708,7 @@ pub async fn run_m1_test(
 
     let cgroup_file =
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
-    upgrade_legacy_cgroup_hooks(&cgroup_file);
+    upgrade_legacy_cgroup_hooks(&cgroup_file)?;
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     let (kmaj, kmin) = crate::probe::parse_kernel_version(release.trim());
@@ -582,9 +727,13 @@ pub async fn run_m1_test(
         .context("missing kite_connect4")?
         .try_into()?;
     c4.load().context("load kite_connect4")?;
+    let mut owned_prog_ids: Vec<(String, u32)> = Vec::new();
     let c4_link = c4
         .attach(&cgroup_file, attach_mode)
         .context("attach kite_connect4")?;
+    if let Ok(info) = c4.info() {
+        owned_prog_ids.push(("kite_connect4".into(), info.id()));
+    }
 
     let c6: &mut CgroupSockAddr = ebpf
         .program_mut("kite_connect6")
@@ -594,6 +743,9 @@ pub async fn run_m1_test(
     let c6_link = c6
         .attach(&cgroup_file, attach_mode)
         .context("attach kite_connect6")?;
+    if let Ok(info) = c6.info() {
+        owned_prog_ids.push(("kite_connect6".into(), info.id()));
+    }
 
     let so: &mut SockOps = ebpf
         .program_mut("kite_sock_ops")
@@ -603,6 +755,14 @@ pub async fn run_m1_test(
     let so_link = so
         .attach(&cgroup_file, attach_mode)
         .context("attach kite_sock_ops")?;
+    if let Ok(info) = so.info() {
+        owned_prog_ids.push(("kite_sock_ops".into(), info.id()));
+    }
+    let state_file = prog_state_path(Path::new(&control_cfg.uds_path));
+    if !owned_prog_ids.is_empty() {
+        save_owned_prog_ids(&state_file, &owned_prog_ids);
+        info!(prog_ids = ?owned_prog_ids, "recorded KiteNext BPF program IDs for safe detach");
+    }
 
     info!(
         cgroup = cgroup_path,
@@ -625,8 +785,9 @@ pub async fn run_m1_test(
     if let Some(sp) = startup_probe {
         handles.push(sp);
     }
-    if let Some(hy2) = primary_hy2 {
-        let udp_port = actual_port.saturating_add(1);
+    if udp_port > 0
+        && let Some(hy2) = primary_hy2
+    {
         match crate::udp_relay::spawn_udp_tproxy_relay(udp_port, hy2) {
             Ok(udp_handles) => handles.extend(udp_handles),
             Err(e) => warn!(udp_port, error = %e, "UDP TPROXY relay disabled"),
@@ -637,6 +798,7 @@ pub async fn run_m1_test(
     let runtime_stats = Arc::new(RuntimeStats::default());
     let lan_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hotspot_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let share_notify = Arc::new(tokio::sync::Notify::new());
 
     let share_handles = crate::lan_proxy::spawn_share_listeners(crate::lan_proxy::ShareContext {
         rules: Arc::clone(&domain_rules),
@@ -645,6 +807,7 @@ pub async fn run_m1_test(
         stats: Arc::clone(&runtime_stats),
         lan_enabled: Arc::clone(&lan_enabled),
         hotspot_enabled: Arc::clone(&hotspot_enabled),
+        share_notify: Arc::clone(&share_notify),
     })
     .await;
     handles.extend(share_handles);
@@ -661,6 +824,7 @@ pub async fn run_m1_test(
         stats: Arc::clone(&runtime_stats),
         lan_enabled: Arc::clone(&lan_enabled),
         hotspot_enabled: Arc::clone(&hotspot_enabled),
+        share_notify,
     });
     match spawn_uds_server(uds_path, Arc::clone(&ctl_state)).await {
         Ok(h) => handles.push(h),
@@ -869,6 +1033,7 @@ pub async fn run_m1_test(
     drop(so_link);
     drop(c6_link);
     drop(c4_link);
+    let _ = std::fs::remove_file(&state_file);
     info!("detached all M1 eBPF hooks cleanly");
     Ok(())
 }

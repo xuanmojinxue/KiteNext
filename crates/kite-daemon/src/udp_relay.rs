@@ -8,31 +8,60 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
-/// Bidirectional client-address <-> Hysteria2 UDP session ID allocator.
+const MAX_UDP_SESSIONS: usize = 4096;
+const UDP_SESSION_TTL: Duration = Duration::from_secs(120);
+
+/// Bidirectional client-address <-> Hysteria2 UDP session ID allocator with TTL & cap.
 #[derive(Debug, Default)]
 pub struct UdpSessionTable {
     next_id: u32,
-    by_client: HashMap<SocketAddr, u32>,
-    by_session: HashMap<u32, SocketAddr>,
+    by_client: HashMap<SocketAddr, (u32, Instant)>,
+    by_session: HashMap<u32, (SocketAddr, Instant)>,
 }
 
 impl UdpSessionTable {
+    fn evict_expired(&mut self, now: Instant) {
+        self.by_client.retain(|_, (id, last)| {
+            let keep = now.duration_since(*last) < UDP_SESSION_TTL;
+            if !keep {
+                self.by_session.remove(id);
+            }
+            keep
+        });
+    }
+
     pub fn get_or_alloc(&mut self, client: SocketAddr) -> u32 {
-        if let Some(&id) = self.by_client.get(&client) {
-            return id;
+        let now = Instant::now();
+        if let Some((id, last)) = self.by_client.get_mut(&client) {
+            *last = now;
+            if let Some((_, slast)) = self.by_session.get_mut(id) {
+                *slast = now;
+            }
+            return *id;
+        }
+        if self.by_client.len() >= MAX_UDP_SESSIONS {
+            self.evict_expired(now);
+            if self.by_client.len() >= MAX_UDP_SESSIONS
+                && let Some((&oldest_client, &(oldest_id, _))) =
+                    self.by_client.iter().min_by_key(|(_, (_, t))| *t)
+            {
+                self.by_client.remove(&oldest_client);
+                self.by_session.remove(&oldest_id);
+            }
         }
         self.next_id = self.next_id.wrapping_add(1).max(1);
         let id = self.next_id;
-        self.by_client.insert(client, id);
-        self.by_session.insert(id, client);
+        self.by_client.insert(client, (id, now));
+        self.by_session.insert(id, (client, now));
         id
     }
 
     pub fn client_for_session(&self, session_id: u32) -> Option<SocketAddr> {
-        self.by_session.get(&session_id).copied()
+        self.by_session.get(&session_id).map(|(addr, _)| *addr)
     }
 
     #[allow(dead_code)]
@@ -45,7 +74,13 @@ impl UdpSessionTable {
 /// Send a UDP reply back to `client` with source address spoofed to `from`
 /// using an `IP_TRANSPARENT` socket (so the App sees the real remote endpoint).
 fn send_transparent_reply(from: SocketAddr, client: SocketAddr, payload: &[u8]) -> std::io::Result<()> {
-    let is_v6 = from.is_ipv6() || client.is_ipv6();
+    if from.is_ipv6() != client.is_ipv6() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "UDP reply address family mismatch",
+        ));
+    }
+    let is_v6 = from.is_ipv6();
     let family = if is_v6 { libc::AF_INET6 } else { libc::AF_INET };
     let raw = unsafe { libc::socket(family, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if raw < 0 {
@@ -59,21 +94,29 @@ fn send_transparent_reply(from: SocketAddr, client: SocketAddr, payload: &[u8]) 
     } else {
         libc::IP_TRANSPARENT
     };
-    unsafe {
+    let rc1 = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             level,
             opt,
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        )
+    };
+    if rc1 != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let rc2 = unsafe {
         libc::setsockopt(
             fd.as_raw_fd(),
             libc::SOL_SOCKET,
             libc::SO_REUSEADDR,
             (&one as *const libc::c_int).cast(),
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
+        )
+    };
+    if rc2 != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     let rc = match from {
         SocketAddr::V4(v4) => {

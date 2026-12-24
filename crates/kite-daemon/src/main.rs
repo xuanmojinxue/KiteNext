@@ -167,8 +167,16 @@ async fn main() -> Result<()> {
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
             let listen_port = if port != 12346 { port } else { cfg.listen.tcp_port };
-            ebpf_loader::run_m1_test(&bpf, &cg, listen_port, &cfg.policy, &cfg.control, &cfg.proxy)
-                .await?;
+            ebpf_loader::run_m1_test(
+                &bpf,
+                &cg,
+                listen_port,
+                cfg.listen.udp_port,
+                &cfg.policy,
+                &cfg.control,
+                &cfg.proxy,
+            )
+            .await?;
         }
         Command::Ctl { sock, cmd } => {
             let line = match cmd.as_str() {

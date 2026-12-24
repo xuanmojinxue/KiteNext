@@ -47,6 +47,7 @@ pub fn bind_tproxy_udp(addr: SocketAddr) -> Result<AsyncFd<OwnedFd>> {
 
     set_opt(libc::SOL_SOCKET, libc::SO_REUSEADDR, "SO_REUSEADDR")?;
     if is_v6 {
+        set_opt(libc::SOL_IPV6, libc::IPV6_V6ONLY, "IPV6_V6ONLY")?;
         set_opt(libc::SOL_IPV6, libc::IPV6_TRANSPARENT, "IPV6_TRANSPARENT")?;
         set_opt(
             libc::SOL_IPV6,

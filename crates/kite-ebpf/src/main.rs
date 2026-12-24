@@ -117,6 +117,25 @@ fn is_loopback_or_unspec_v6(a: &[u8; 16]) -> bool {
     all_zero && (a[15] == 0 || a[15] == 1)
 }
 
+#[inline(always)]
+fn is_force_proxy(uid: u32) -> bool {
+    if let Some(&flags) = unsafe { UID_POLICY.get(&uid) } {
+        return (flags & (uid_policy::FORCE_PROXY | uid_policy::SKIP_DIRECT_MAP)) != 0;
+    }
+    false
+}
+
+/// Stage `SockMeta` for `sock_ops` handover. Returns `Some(verdict)` to return
+/// immediately WITHOUT redirecting if staging failed (fail-closed for forced
+/// proxy UIDs, fail-open for default flows).
+#[inline(always)]
+fn stage_sock_meta(sock_cookie: u64, meta: &SockMeta, uid: u32) -> Option<i32> {
+    if sock_cookie == 0 || SOCK_META.insert(&sock_cookie, meta, 0).is_err() {
+        return Some(if is_force_proxy(uid) { 0 } else { 1 });
+    }
+    None
+}
+
 #[cgroup_sock_addr(connect4)]
 pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
     let Some(p) = params() else {
@@ -160,7 +179,9 @@ pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
         _pad: 0,
     };
 
-    let _ = SOCK_META.insert(&sock_cookie, &meta, 0);
+    if let Some(verdict) = stage_sock_meta(sock_cookie, &meta, uid) {
+        return verdict;
+    }
 
     sa.user_ip4 = LOOPBACK_V4_NE;
     sa.user_port = p.tcp_proxy_port.to_be() as u32;
@@ -238,7 +259,9 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
         _pad: 0,
     };
 
-    let _ = SOCK_META.insert(&sock_cookie, &meta, 0);
+    if let Some(verdict) = stage_sock_meta(sock_cookie, &meta, uid) {
+        return verdict;
+    }
 
     if v4_mapped {
         sa.user_ip6[0] = 0;
@@ -270,6 +293,9 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
         return 1;
     }
     let sock_cookie = unsafe { bpf_get_socket_cookie(ctx.ops as *mut core::ffi::c_void) };
+    if sock_cookie == 0 {
+        return 1;
+    }
     let Some(meta) = (unsafe { SOCK_META.get(&sock_cookie) }) else {
         return 1;
     };
@@ -299,12 +325,25 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
         src_ip[4..8].copy_from_slice(&w1.to_ne_bytes());
         src_ip[8..12].copy_from_slice(&w2.to_ne_bytes());
         src_ip[12..16].copy_from_slice(&w3.to_ne_bytes());
-        let key = TcpHandoverKey {
-            src_ip,
-            src_port: ctx.local_port() as u16,
-            proxy_port: p.tcp_proxy_port,
-            family,
-            _pad: 0,
+        // Normalize ::ffff:a.b.c.d to AF_INET key so v4_listener accept() matches.
+        let key = if is_v4_mapped_v6(&src_ip) {
+            let mut v4_src = [0u8; 16];
+            v4_src[0..4].copy_from_slice(&src_ip[12..16]);
+            TcpHandoverKey {
+                src_ip: v4_src,
+                src_port: ctx.local_port() as u16,
+                proxy_port: p.tcp_proxy_port,
+                family: AF_INET_VALUE,
+                _pad: 0,
+            }
+        } else {
+            TcpHandoverKey {
+                src_ip,
+                src_port: ctx.local_port() as u16,
+                proxy_port: p.tcp_proxy_port,
+                family,
+                _pad: 0,
+            }
         };
         let _ = ORIG_DST_TCP.insert(&key, &meta_val, 0);
         let _ = SOCK_META.remove(&sock_cookie);

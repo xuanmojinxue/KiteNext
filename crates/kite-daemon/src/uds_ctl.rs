@@ -18,7 +18,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
 
@@ -189,6 +189,7 @@ pub struct CtlState {
     pub stats: Arc<RuntimeStats>,
     pub lan_enabled: Arc<AtomicBool>,
     pub hotspot_enabled: Arc<AtomicBool>,
+    pub share_notify: Arc<tokio::sync::Notify>,
 }
 
 fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
@@ -268,11 +269,13 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
         }
         CtlRequest::SetLanProxy { enabled } => {
             state.lan_enabled.store(enabled, Ordering::Relaxed);
+            state.share_notify.notify_waiters();
             info!(enabled, "toggled LAN mixed HTTP/SOCKS5 proxy via UDS");
             status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::SetHotspot { enabled } => {
             state.hotspot_enabled.store(enabled, Ordering::Relaxed);
+            state.share_notify.notify_waiters();
             info!(enabled, "toggled Hotspot transparent REDIRECT listener via UDS");
             status_resp(state, state.policy.load().epoch)
         }
@@ -311,12 +314,18 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
 }
 
 fn spawn_accept_loop(listener: UnixListener, state: Arc<CtlState>) -> tokio::task::JoinHandle<()> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(16));
     tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                        drop(stream);
+                        continue;
+                    };
                     let state = Arc::clone(&state);
                     tokio::spawn(async move {
+                        let _permit = permit;
                         let Ok(cred) = stream.peer_cred() else {
                             warn!("UDS rejected connection: cannot read SO_PEERCRED");
                             return;
@@ -372,24 +381,44 @@ pub async fn spawn_abstract_uds_server(
     Ok(spawn_accept_loop(listener, state))
 }
 
+const MAX_CTL_LINE_BYTES: u64 = 256 * 1024;
+const CTL_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 async fn serve_connection(stream: UnixStream, state: &CtlState) -> Result<()> {
     let (reader, mut writer) = stream.into_split();
-    let mut lines = BufReader::new(reader).lines();
-    while let Some(line) = lines.next_line().await? {
-        if line.len() > 256 * 1024 {
+    let mut reader = BufReader::new(reader);
+    loop {
+        let mut buf = Vec::new();
+        let read_res = tokio::time::timeout(CTL_IO_TIMEOUT, async {
+            let mut limited = (&mut reader).take(MAX_CTL_LINE_BYTES + 1);
+            limited.read_until(b'\n', &mut buf).await
+        })
+        .await;
+        let n = match read_res {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => return Err(e.into()),
+            Err(_) => break,
+        };
+        if (n as u64) > MAX_CTL_LINE_BYTES {
             let resp = CtlResponse::err("request too large");
             let mut out = serde_json::to_vec(&resp)?;
             out.push(b'\n');
-            writer.write_all(&out).await?;
+            let _ = tokio::time::timeout(CTL_IO_TIMEOUT, writer.write_all(&out)).await;
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<CtlRequest>(&line) {
+        let resp = match serde_json::from_str::<CtlRequest>(trimmed) {
             Ok(req) => handle_request(state, req),
             Err(e) => CtlResponse::err(format!("invalid request: {e}")),
         };
         let mut out = serde_json::to_vec(&resp)?;
         out.push(b'\n');
-        writer.write_all(&out).await?;
+        tokio::time::timeout(CTL_IO_TIMEOUT, writer.write_all(&out)).await??;
     }
     Ok(())
 }
@@ -460,6 +489,7 @@ mod tests {
             stats: Arc::new(RuntimeStats::default()),
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
+            share_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
@@ -520,6 +550,7 @@ mod tests {
             stats: Arc::new(RuntimeStats::default()),
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
+            share_notify: Arc::new(tokio::sync::Notify::new()),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 

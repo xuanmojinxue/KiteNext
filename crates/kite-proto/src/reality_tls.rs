@@ -280,12 +280,18 @@ fn build_client_hello(sni: &str, client_random: &[u8; 32], client_x25519_pub: &[
 }
 
 fn parse_server_hello(sh: &[u8]) -> Result<(u16, [u8; 32])> {
-    if sh.len() < 38 || sh[0] != HS_SERVER_HELLO {
+    if sh.len() < 39 || sh[0] != HS_SERVER_HELLO {
         bail!("invalid TLS ServerHello");
     }
     let body = &sh[4..];
+    if body.len() < 35 {
+        bail!("truncated ServerHello body");
+    }
     let sid_len = body[34] as usize;
-    let mut pos = 35 + sid_len;
+    let pos = 35usize
+        .checked_add(sid_len)
+        .ok_or_else(|| anyhow::anyhow!("ServerHello sid_len overflow"))?;
+    let mut pos = pos;
     if pos + 3 > body.len() {
         bail!("truncated ServerHello");
     }
@@ -296,7 +302,12 @@ fn parse_server_hello(sh: &[u8]) -> Result<(u16, [u8; 32])> {
     }
     let ext_len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
     pos += 2;
-    let end = (pos + ext_len).min(body.len());
+    let end = pos
+        .checked_add(ext_len)
+        .ok_or_else(|| anyhow::anyhow!("ServerHello ext_len overflow"))?;
+    if end > body.len() {
+        bail!("truncated ServerHello extensions");
+    }
     let mut server_pub: Option<[u8; 32]> = None;
     let mut is_tls13 = false;
     while pos + 4 <= end {
@@ -405,6 +416,9 @@ impl RealityTlsStream {
 
         // REALITY authKey from static server pbk + SAME client ephemeral scalar!
         let shared_auth = x25519(&client_priv, &params.public_key);
+        if shared_auth.iter().all(|&b| b == 0) {
+            bail!("invalid low-order REALITY server public key");
+        }
         let auth_key = derive_auth_key(&shared_auth, &client_random)?;
 
         let mut ch = build_client_hello(&params.server_name, &client_random, &client_pub);
@@ -451,6 +465,9 @@ impl RealityTlsStream {
 
         // Derive TLS 1.3 Handshake Secrets from SAME client_priv + ServerHello key_share!
         let tls_shared = x25519(&client_priv, &server_pub);
+        if tls_shared.iter().all(|&b| b == 0) {
+            bail!("invalid low-order ServerHello X25519 public key");
+        }
         let zeros = vec![0u8; spec.hash_len];
         let early_secret = hkdf_extract_bytes(spec.hkdf, &zeros, &zeros, spec.hash_len)?;
         let empty_hash = digest::digest(spec.digest, &[]);
@@ -483,11 +500,17 @@ impl RealityTlsStream {
                 continue;
             }
             hs_buf.extend_from_slice(pt);
+            if hs_buf.len() > 64 * 1024 {
+                bail!("TLS 1.3 encrypted handshake buffer exceeded 64 KiB");
+            }
             while hs_buf.len() >= 4 {
                 let mtype = hs_buf[0];
                 let mlen = ((hs_buf[1] as usize) << 16)
                     | ((hs_buf[2] as usize) << 8)
                     | (hs_buf[3] as usize);
+                if mlen > 64 * 1024 {
+                    bail!("TLS 1.3 handshake message too large: {mlen}");
+                }
                 if hs_buf.len() < 4 + mlen {
                     break;
                 }
@@ -720,7 +743,11 @@ impl AsyncWrite for RealityTlsStream {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        let _ = this.poll_flush_inner(cx);
+        match this.poll_flush_inner(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {}
+        }
         Pin::new(&mut this.tcp).poll_shutdown(cx)
     }
 }
@@ -731,6 +758,12 @@ impl RealityTlsStream {
             match Pin::new(&mut self.tcp).poll_write(cx, &self.tx_wire[self.tx_wire_pos..]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero flushing Reality TLS socket",
+                    )))
+                }
                 Poll::Ready(Ok(n)) => self.tx_wire_pos += n,
             }
         }
@@ -748,10 +781,12 @@ pub fn encode_vless_reality_header(
     if let Some(f) = flow.filter(|s| !s.is_empty()) {
         // VLESS addons protobuf: field 1 (string) = flow.
         let fbytes = f.as_bytes();
+        anyhow::ensure!(fbytes.len() <= 127, "VLESS flow name too long: {}", fbytes.len());
         let mut addons = Vec::with_capacity(2 + fbytes.len());
         addons.push(0x0a); // field 1, wire type 2 (length-delimited)
         addons.push(fbytes.len() as u8);
         addons.extend_from_slice(fbytes);
+        anyhow::ensure!(addons.len() <= 255, "VLESS addons too long: {}", addons.len());
         // Replace the trailing 0x00 addons_len byte from encode_request_header.
         let mut out = Vec::with_capacity(hdr.len() + addons.len());
         out.extend_from_slice(&hdr[..17]);
@@ -1023,6 +1058,12 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
             match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vision write zero on flush",
+                    )))
+                }
                 Poll::Ready(Ok(n)) => this.tx_pos += n,
             }
         }
@@ -1030,6 +1071,44 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+        let this = self.get_mut();
+        while this.tx_pos < this.tx_buf.len() {
+            match Pin::new(&mut this.inner).poll_write(cx, &this.tx_buf[this.tx_pos..]) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "vision write zero on shutdown",
+                    )))
+                }
+                Poll::Ready(Ok(n)) => this.tx_pos += n,
+            }
+        }
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_server_hello_rejects_short_frames_without_panic() {
+        let mut sh = [0u8; 38];
+        sh[0] = HS_SERVER_HELLO;
+        assert!(parse_server_hello(&sh).is_err());
+        let mut sh2 = [0u8; 39];
+        sh2[0] = HS_SERVER_HELLO;
+        sh2[38] = 100; // sid_len exceeds buffer
+        assert!(parse_server_hello(&sh2).is_err());
+    }
+
+    #[test]
+    fn encode_vless_reality_header_rejects_oversized_flow() {
+        let uuid = [0u8; 16];
+        let target = crate::TargetAddr::Domain("example.com".into(), 443);
+        let long_flow = "a".repeat(200);
+        assert!(encode_vless_reality_header(&uuid, &target, Some(&long_flow)).is_err());
     }
 }

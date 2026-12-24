@@ -12,19 +12,24 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup};
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::AsRawFd;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::task::{Context as TaskCtx, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, info, warn};
 
 pub const DEFAULT_LAN_PORT: u16 = 7890;
 pub const DEFAULT_HOTSPOT_PORT: u16 = 12348;
 const SO_ORIGINAL_DST: libc::c_int = 80;
+const MAX_SHARE_CONNS: usize = 256;
+const SHARE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 
 #[derive(Clone)]
 pub struct ShareContext {
@@ -34,6 +39,36 @@ pub struct ShareContext {
     pub stats: Arc<RuntimeStats>,
     pub lan_enabled: Arc<AtomicBool>,
     pub hotspot_enabled: Arc<AtomicBool>,
+    pub share_notify: Arc<Notify>,
+}
+
+fn is_allowed_lan_peer(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local()
+            } else {
+                v6.is_loopback() || v6.is_unique_local() || v6.is_unicast_link_local()
+            }
+        }
+    }
+}
+
+fn is_loopback_target(target: &TargetAddr) -> bool {
+    match target {
+        TargetAddr::Socket(sa) => sa.ip().is_loopback() || sa.ip().is_unspecified(),
+        TargetAddr::Domain(host, _) => {
+            let h = host.trim().to_ascii_lowercase();
+            if h == "localhost" || h.ends_with(".localhost") {
+                return true;
+            }
+            if let Ok(ip) = h.parse::<IpAddr>() {
+                return ip.is_loopback() || ip.is_unspecified();
+            }
+            false
+        }
+    }
 }
 
 struct ShareCounting<S> {
@@ -83,62 +118,113 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ShareCounting<S> {
     }
 }
 
-/// Spawn the LAN Mixed HTTP/SOCKS5 listener (`0.0.0.0:7890`) and Hotspot
-/// transparent `SO_ORIGINAL_DST` listener (`0.0.0.0:12348`).
+/// Manage the LAN Mixed HTTP/SOCKS5 listener (`0.0.0.0:7890`) and Hotspot
+/// transparent `SO_ORIGINAL_DST` listener (`0.0.0.0:12348`) on demand:
+/// sockets are ONLY bound while their toggle is enabled, and closed immediately
+/// when disabled via UDS.
 pub async fn spawn_share_listeners(ctx: ShareContext) -> Vec<tokio::task::JoinHandle<()>> {
     let mut handles = Vec::new();
+    let lan_sem = Arc::new(Semaphore::new(MAX_SHARE_CONNS));
+    let ap_sem = Arc::new(Semaphore::new(MAX_SHARE_CONNS));
 
-    match TcpListener::bind(("0.0.0.0", DEFAULT_LAN_PORT)).await {
-        Ok(listener) => {
-            info!(port = DEFAULT_LAN_PORT, "LAN mixed HTTP/SOCKS5 proxy bound");
-            let ctx = ctx.clone();
-            handles.push(tokio::spawn(async move {
+    {
+        let ctx = ctx.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                while !ctx.lan_enabled.load(Ordering::Relaxed) {
+                    ctx.share_notify.notified().await;
+                }
+                let listener = match TcpListener::bind(("0.0.0.0", DEFAULT_LAN_PORT)).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        warn!(port = DEFAULT_LAN_PORT, error = %e, "LAN proxy bind failed");
+                        ctx.lan_enabled.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                info!(port = DEFAULT_LAN_PORT, "LAN mixed HTTP/SOCKS5 proxy opened");
                 loop {
-                    match listener.accept().await {
-                        Ok((stream, peer)) => {
+                    tokio::select! {
+                        _ = ctx.share_notify.notified() => {
                             if !ctx.lan_enabled.load(Ordering::Relaxed) {
-                                drop(stream);
-                                continue;
+                                info!(port = DEFAULT_LAN_PORT, "LAN proxy closed");
+                                break;
                             }
-                            let c = ctx.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_mixed_client(stream, peer, c).await {
-                                    debug!(%peer, error = %e, "LAN proxy client ended");
-                                }
-                            });
                         }
-                        Err(e) => warn!(error = %e, "LAN proxy accept error"),
+                        res = listener.accept() => match res {
+                            Ok((stream, peer)) => {
+                                if !is_allowed_lan_peer(peer.ip()) {
+                                    warn!(%peer, "rejected non-LAN client on mixed proxy");
+                                    drop(stream);
+                                    continue;
+                                }
+                                let Ok(permit) = Arc::clone(&lan_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let c = ctx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(e) = handle_mixed_client(stream, peer, c).await {
+                                        debug!(%peer, error = %e, "LAN proxy client ended");
+                                    }
+                                });
+                            }
+                            Err(e) => warn!(error = %e, "LAN proxy accept error"),
+                        }
                     }
                 }
-            }));
-        }
-        Err(e) => warn!(port = DEFAULT_LAN_PORT, error = %e, "LAN proxy bind skipped"),
+            }
+        }));
     }
 
-    match TcpListener::bind(("0.0.0.0", DEFAULT_HOTSPOT_PORT)).await {
-        Ok(listener) => {
-            info!(port = DEFAULT_HOTSPOT_PORT, "Hotspot transparent REDIRECT listener bound");
-            handles.push(tokio::spawn(async move {
+    {
+        handles.push(tokio::spawn(async move {
+            loop {
+                while !ctx.hotspot_enabled.load(Ordering::Relaxed) {
+                    ctx.share_notify.notified().await;
+                }
+                let listener = match TcpListener::bind(("0.0.0.0", DEFAULT_HOTSPOT_PORT)).await {
+                    Ok(l) => l,
+                    Err(e) => {
+                        warn!(port = DEFAULT_HOTSPOT_PORT, error = %e, "Hotspot bind failed");
+                        ctx.hotspot_enabled.store(false, Ordering::Relaxed);
+                        continue;
+                    }
+                };
+                info!(port = DEFAULT_HOTSPOT_PORT, "Hotspot transparent REDIRECT listener opened");
                 loop {
-                    match listener.accept().await {
-                        Ok((stream, peer)) => {
+                    tokio::select! {
+                        _ = ctx.share_notify.notified() => {
                             if !ctx.hotspot_enabled.load(Ordering::Relaxed) {
-                                drop(stream);
-                                continue;
+                                info!(port = DEFAULT_HOTSPOT_PORT, "Hotspot listener closed");
+                                break;
                             }
-                            let c = ctx.clone();
-                            tokio::spawn(async move {
-                                if let Err(e) = handle_hotspot_client(stream, peer, c).await {
-                                    debug!(%peer, error = %e, "Hotspot client ended");
-                                }
-                            });
                         }
-                        Err(e) => warn!(error = %e, "Hotspot accept error"),
+                        res = listener.accept() => match res {
+                            Ok((stream, peer)) => {
+                                if !is_allowed_lan_peer(peer.ip()) {
+                                    drop(stream);
+                                    continue;
+                                }
+                                let Ok(permit) = Arc::clone(&ap_sem).try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
+                                let c = ctx.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    if let Err(e) = handle_hotspot_client(stream, peer, c).await {
+                                        debug!(%peer, error = %e, "Hotspot client ended");
+                                    }
+                                });
+                            }
+                            Err(e) => warn!(error = %e, "Hotspot accept error"),
+                        }
                     }
                 }
-            }));
-        }
-        Err(e) => warn!(port = DEFAULT_HOTSPOT_PORT, error = %e, "Hotspot bind skipped"),
+            }
+        }));
     }
 
     handles
@@ -151,6 +237,9 @@ async fn dial_and_relay(
     ctx: &ShareContext,
     initial_payload: Option<&[u8]>,
 ) -> Result<()> {
+    if is_loopback_target(&target) {
+        anyhow::bail!("blocked loopback SSRF target {target}");
+    }
     let domain = match &target {
         TargetAddr::Domain(h, _) => Some(h.as_str()),
         TargetAddr::Socket(_) => None,
@@ -207,7 +296,7 @@ async fn dial_and_relay(
 
 async fn handle_mixed_client(stream: TcpStream, peer: SocketAddr, ctx: ShareContext) -> Result<()> {
     let mut peek = [0u8; 1];
-    stream.peek(&mut peek).await?;
+    tokio::time::timeout(SHARE_HANDSHAKE_TIMEOUT, stream.peek(&mut peek)).await??;
     let tag = format!("lan:{}", peer.ip());
     if peek[0] == 0x05 {
         handle_socks5(stream, &tag, &ctx).await
@@ -217,58 +306,83 @@ async fn handle_mixed_client(stream: TcpStream, peer: SocketAddr, ctx: ShareCont
 }
 
 async fn handle_socks5(mut s: TcpStream, tag: &str, ctx: &ShareContext) -> Result<()> {
-    let mut hdr = [0u8; 2];
-    s.read_exact(&mut hdr).await?;
-    let nmethods = hdr[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    s.read_exact(&mut methods).await?;
-    s.write_all(&[0x05, 0x00]).await?; // NO AUTH
+    let target = tokio::time::timeout(SHARE_HANDSHAKE_TIMEOUT, async {
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).await?;
+        let nmethods = hdr[1] as usize;
+        let mut methods = vec![0u8; nmethods];
+        s.read_exact(&mut methods).await?;
+        s.write_all(&[0x05, 0x00]).await?; // NO AUTH
 
-    let mut req = [0u8; 4];
-    s.read_exact(&mut req).await?;
-    if req[1] != 0x01 {
-        // CONNECT only
-        s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
-        anyhow::bail!("unsupported SOCKS5 cmd {}", req[1]);
-    }
-    let target = match req[3] {
-        0x01 => {
-            let mut b = [0u8; 6];
-            s.read_exact(&mut b).await?;
-            let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
-            let port = u16::from_be_bytes([b[4], b[5]]);
-            TargetAddr::Socket(SocketAddr::from((ip, port)))
+        let mut req = [0u8; 4];
+        s.read_exact(&mut req).await?;
+        if req[1] != 0x01 {
+            // CONNECT only
+            s.write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+            anyhow::bail!("unsupported SOCKS5 cmd {}", req[1]);
         }
-        0x03 => {
-            let mut lb = [0u8; 1];
-            s.read_exact(&mut lb).await?;
-            let mut db = vec![0u8; lb[0] as usize + 2];
-            s.read_exact(&mut db).await?;
-            let port = u16::from_be_bytes([db[db.len() - 2], db[db.len() - 1]]);
-            let host = String::from_utf8_lossy(&db[..db.len() - 2]).into_owned();
-            TargetAddr::Domain(host, port)
+        let target = match req[3] {
+            0x01 => {
+                let mut b = [0u8; 6];
+                s.read_exact(&mut b).await?;
+                let ip = Ipv4Addr::new(b[0], b[1], b[2], b[3]);
+                let port = u16::from_be_bytes([b[4], b[5]]);
+                TargetAddr::Socket(SocketAddr::from((ip, port)))
+            }
+            0x03 => {
+                let mut lb = [0u8; 1];
+                s.read_exact(&mut lb).await?;
+                let mut db = vec![0u8; lb[0] as usize + 2];
+                s.read_exact(&mut db).await?;
+                let port = u16::from_be_bytes([db[db.len() - 2], db[db.len() - 1]]);
+                let host = String::from_utf8_lossy(&db[..db.len() - 2]).into_owned();
+                TargetAddr::Domain(host, port)
+            }
+            0x04 => {
+                let mut b = [0u8; 18];
+                s.read_exact(&mut b).await?;
+                let mut oct = [0u8; 16];
+                oct.copy_from_slice(&b[..16]);
+                let port = u16::from_be_bytes([b[16], b[17]]);
+                TargetAddr::Socket(SocketAddr::from((Ipv6Addr::from(oct), port)))
+            }
+            other => anyhow::bail!("unsupported SOCKS5 atyp {other}"),
+        };
+        if is_loopback_target(&target) {
+            s.write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+            anyhow::bail!("blocked loopback SSRF target {target}");
         }
-        0x04 => {
-            let mut b = [0u8; 18];
-            s.read_exact(&mut b).await?;
-            let mut oct = [0u8; 16];
-            oct.copy_from_slice(&b[..16]);
-            let port = u16::from_be_bytes([b[16], b[17]]);
-            TargetAddr::Socket(SocketAddr::from((Ipv6Addr::from(oct), port)))
-        }
-        other => anyhow::bail!("unsupported SOCKS5 atyp {other}"),
-    };
-    s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+        s.write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]).await?;
+        Ok::<_, anyhow::Error>(target)
+    })
+    .await??;
     dial_and_relay(s, target, tag, ctx, None).await
 }
 
 async fn handle_http_proxy(mut s: TcpStream, tag: &str, ctx: &ShareContext) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let n = s.read(&mut buf).await?;
-    if n == 0 {
+    let buf = tokio::time::timeout(SHARE_HANDSHAKE_TIMEOUT, async {
+        let mut buf = Vec::with_capacity(1024);
+        let mut chunk = [0u8; 2048];
+        loop {
+            let n = s.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                anyhow::bail!("HTTP proxy header too large");
+            }
+        }
+        Ok::<_, anyhow::Error>(buf)
+    })
+    .await??;
+    if buf.is_empty() {
         return Ok(());
     }
-    let req_str = String::from_utf8_lossy(&buf[..n]);
+    let req_str = String::from_utf8_lossy(&buf);
     let first_line = req_str.lines().next().unwrap_or("");
     let mut parts = first_line.split_whitespace();
     let method = parts.next().unwrap_or("");
@@ -276,10 +390,14 @@ async fn handle_http_proxy(mut s: TcpStream, tag: &str, ctx: &ShareContext) -> R
 
     if method.eq_ignore_ascii_case("CONNECT") {
         let (host, port) = parse_host_port(uri, 443)?;
+        let target = TargetAddr::Domain(host, port);
+        if is_loopback_target(&target) {
+            s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await?;
+            anyhow::bail!("blocked loopback SSRF target {target}");
+        }
         s.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-        dial_and_relay(s, TargetAddr::Domain(host, port), tag, ctx, None).await
+        dial_and_relay(s, target, tag, ctx, None).await
     } else {
-        // Plain HTTP proxy request: extract Host header or URL authority.
         let host_hdr = req_str
             .lines()
             .find_map(|l| {
@@ -289,7 +407,7 @@ async fn handle_http_proxy(mut s: TcpStream, tag: &str, ctx: &ShareContext) -> R
             .or_else(|| uri.strip_prefix("http://").and_then(|u| u.split('/').next()))
             .ok_or_else(|| anyhow::anyhow!("missing HTTP Host"))?;
         let (host, port) = parse_host_port(host_hdr, 80)?;
-        dial_and_relay(s, TargetAddr::Domain(host, port), tag, ctx, Some(&buf[..n])).await
+        dial_and_relay(s, TargetAddr::Domain(host, port), tag, ctx, Some(&buf)).await
     }
 }
 
@@ -360,5 +478,16 @@ mod tests {
         assert_eq!(parse_host_port("example.com:443", 443).unwrap(), ("example.com".into(), 443));
         assert_eq!(parse_host_port("example.com", 80).unwrap(), ("example.com".into(), 80));
         assert_eq!(parse_host_port("[::1]:8443", 443).unwrap(), ("::1".into(), 8443));
+    }
+
+    #[test]
+    fn blocks_public_peers_and_loopback_targets() {
+        assert!(is_allowed_lan_peer("127.0.0.1".parse().unwrap()));
+        assert!(is_allowed_lan_peer("192.168.1.50".parse().unwrap()));
+        assert!(is_allowed_lan_peer("10.0.0.8".parse().unwrap()));
+        assert!(!is_allowed_lan_peer("8.8.8.8".parse().unwrap()));
+        assert!(is_loopback_target(&TargetAddr::Domain("localhost".into(), 80)));
+        assert!(is_loopback_target(&TargetAddr::Socket("127.0.0.1:8080".parse().unwrap())));
+        assert!(!is_loopback_target(&TargetAddr::Domain("example.com".into(), 443)));
     }
 }
