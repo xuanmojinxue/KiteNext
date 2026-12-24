@@ -313,8 +313,9 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
             family,
             _pad: 0,
         };
-        let _ = ORIG_DST_TCP.insert(&key, &meta_val, 0);
-        let _ = SOCK_META.remove(&sock_cookie);
+        if ORIG_DST_TCP.insert(&key, &meta_val, 0).is_ok() {
+            let _ = SOCK_META.remove(&sock_cookie);
+        }
     } else if family == AF_INET6_VALUE {
         let mut src_ip = [0u8; 16];
         let w0 = unsafe { core::ptr::read_volatile(&(*ctx.ops).local_ip6[0]) };
@@ -345,8 +346,9 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
                 _pad: 0,
             }
         };
-        let _ = ORIG_DST_TCP.insert(&key, &meta_val, 0);
-        let _ = SOCK_META.remove(&sock_cookie);
+        if ORIG_DST_TCP.insert(&key, &meta_val, 0).is_ok() {
+            let _ = SOCK_META.remove(&sock_cookie);
+        }
     }
     1
 }
