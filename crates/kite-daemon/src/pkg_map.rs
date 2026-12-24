@@ -54,6 +54,13 @@ impl PackageMap {
             .map(String::as_str)
     }
 
+    pub fn uids_for_package(&self, pkg: &str) -> Vec<u32> {
+        self.by_uid
+            .iter()
+            .filter_map(|(&uid, p)| (p == pkg).then_some(uid))
+            .collect()
+    }
+
     pub fn len(&self) -> usize {
         self.by_uid.len()
     }
@@ -87,5 +94,6 @@ com.example.shared 10150 0 /data/user/0/com.example.shared default
         // Android dual-app / work-profile UID (user 999 -> 99900000 + app_id).
         assert_eq!(map.get(99910150), Some("com.tencent.mm"));
         assert_eq!(map.get(99999), None);
+        assert_eq!(map.uids_for_package("com.tencent.mm"), vec![10150]);
     }
 }

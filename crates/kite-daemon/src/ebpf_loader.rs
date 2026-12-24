@@ -19,7 +19,7 @@ use crate::uds_ctl::{
 use kite_dns::AttributionCache;
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
-    TcpHandoverKey, uid_policy,
+    TcpHandoverKey,
 };
 use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup, hysteria2::Hysteria2Outbound};
 use std::fs::File;
@@ -235,11 +235,11 @@ fn attach_prog_fd(cgroup_fd: u32, fd: &OwnedFd, attach_type: u32, flags: u32) ->
 /// Fails closed if `prog_ids.txt` is missing or empty unless `force_name_match`
 /// is explicitly requested. Every candidate is verified against `prog_id`,
 /// exact `prog_name`, `prog_type`, and `attach_type`.
-pub fn detach_m1_hooks(cgroup_path: &str, force_name_match: bool) -> Result<()> {
+pub fn detach_m1_hooks(cgroup_path: &str, force_name_match: bool, state_override: Option<&Path>) -> Result<()> {
     let cgroup_file =
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
     let cgroup_fd = cgroup_file.as_raw_fd() as u32;
-    let state_path = Path::new(DEFAULT_PROG_STATE_PATH);
+    let state_path = state_override.unwrap_or_else(|| Path::new(DEFAULT_PROG_STATE_PATH));
     let saved_ids = load_owned_prog_ids(state_path);
     if saved_ids.is_none() && !force_name_match {
         bail!(
@@ -731,15 +731,17 @@ pub async fn run_m1_test(
 
     seed_static_direct_maps(&mut ebpf, policy_cfg)?;
 
-    if !skip_uids.is_empty()
-        && let Some(map) = ebpf.map_mut("UID_POLICY")
-    {
-        let mut uid_map: BpfHashMap<_, u32, u32> = BpfHashMap::try_from(map)?;
-        for &uid in skip_uids {
-            uid_map.insert(&uid, &uid_policy::FORCE_DIRECT, 0)?;
-            info!(uid, "added UID to FORCE_DIRECT bypass");
-        }
-    }
+    let uid_policy_map: Option<crate::uds_ctl::UidPolicyMap> = ebpf
+        .take_map("UID_POLICY")
+        .and_then(|m| BpfHashMap::<MapData, u32, u32>::try_from(m).ok())
+        .map(|mut uid_map| {
+            for (uid, flag) in policy.load().kernel_uid_policy_entries(&pkgs) {
+                if uid_map.insert(&uid, &flag, 0).is_ok() {
+                    info!(uid, flag, "seeded kernel UID_POLICY entry");
+                }
+            }
+            Arc::new(std::sync::Mutex::new(uid_map))
+        });
 
     let cgroup_file =
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
@@ -865,6 +867,7 @@ pub async fn run_m1_test(
         lan_enabled: Arc::clone(&lan_enabled),
         hotspot_enabled: Arc::clone(&hotspot_enabled),
         share_notify,
+        uid_policy_map,
     });
     match spawn_uds_server(uds_path, Arc::clone(&ctl_state)).await {
         Ok(h) => handles.push(h),

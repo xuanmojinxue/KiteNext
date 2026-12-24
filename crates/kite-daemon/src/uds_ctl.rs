@@ -177,6 +177,8 @@ pub fn is_peer_authorized(peer_uid: u32, allowed_uids: &HashSet<u32>) -> bool {
     peer_uid == 0 || peer_uid == self_uid || allowed_uids.contains(&peer_uid)
 }
 
+pub type UidPolicyMap = Arc<StdMutex<aya::maps::HashMap<aya::maps::MapData, u32, u32>>>;
+
 pub struct CtlState {
     pub policy: Arc<ArcSwap<PolicySnapshot>>,
     pub rules: Arc<ArcSwap<DomainRules>>,
@@ -190,6 +192,7 @@ pub struct CtlState {
     pub lan_enabled: Arc<AtomicBool>,
     pub hotspot_enabled: Arc<AtomicBool>,
     pub share_notify: Arc<tokio::sync::Notify>,
+    pub uid_policy_map: Option<UidPolicyMap>,
 }
 
 fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
@@ -263,6 +266,20 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
             }
             let next_epoch = state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
             let next_snap = Arc::new(state.policy.load().with_app_pin(next_epoch, pkg.clone(), node.clone()));
+            if let Some(ref map_mu) = state.uid_policy_map
+                && let Ok(mut uid_map) = map_mu.lock()
+            {
+                for uid in state.pkgs.uids_for_package(&pkg) {
+                    match next_snap.kernel_uid_flag_for_uid(uid, &state.pkgs) {
+                        Some(flag) => {
+                            let _ = uid_map.insert(&uid, &flag, 0);
+                        }
+                        None => {
+                            let _ = uid_map.remove(&uid);
+                        }
+                    }
+                }
+            }
             state.policy.store(next_snap);
             info!(%pkg, node = ?node, epoch = next_epoch, "updated per-app node pin via UDS");
             status_resp(state, next_epoch)
@@ -288,6 +305,13 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                     merged_policy.app_pins.entry(pkg).or_insert(node);
                 }
                 let next_snap = Arc::new(PolicySnapshot::build(next_epoch, &merged_policy));
+                if let Some(ref map_mu) = state.uid_policy_map
+                    && let Ok(mut uid_map) = map_mu.lock()
+                {
+                    for (uid, flag) in next_snap.kernel_uid_policy_entries(&state.pkgs) {
+                        let _ = uid_map.insert(&uid, &flag, 0);
+                    }
+                }
                 state.policy.store(next_snap);
 
                 let mut direct_domains = cfg.policy.direct_domains.clone();
@@ -490,6 +514,7 @@ mod tests {
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
             share_notify: Arc::new(tokio::sync::Notify::new()),
+            uid_policy_map: None,
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
@@ -551,6 +576,7 @@ mod tests {
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
             share_notify: Arc::new(tokio::sync::Notify::new()),
+            uid_policy_map: None,
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 

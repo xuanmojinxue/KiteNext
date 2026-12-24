@@ -61,9 +61,16 @@ pub fn parse_https_url(url: &str) -> Result<(String, u16, String)> {
     } else {
         (authority.to_string(), 443)
     };
-    anyhow::ensure!(!host.is_empty(), "empty host in subscription URL");
+    anyhow::ensure!(
+        !host.is_empty()
+            && !host.bytes().any(|b| b.is_ascii_control())
+            && !path.bytes().any(|b| b.is_ascii_control()),
+        "invalid control character or empty host in subscription URL"
+    );
     Ok((host, port, path))
 }
+
+const MAX_SUB_BYTES: usize = 2 * 1024 * 1024;
 
 /// Fetch a subscription body over HTTPS (pure-Rust `rustls` + `ring`).
 pub async fn fetch_https_body(url: &str) -> Result<String> {
@@ -98,9 +105,17 @@ pub async fn fetch_https_body(url: &str) -> Result<String> {
     );
     tls.write_all(req.as_bytes()).await?;
     let mut raw = Vec::with_capacity(16 * 1024);
-    tokio::time::timeout(Duration::from_secs(15), tls.read_to_end(&mut raw))
-        .await
-        .context("subscription read timed out")??;
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        (&mut tls).take((MAX_SUB_BYTES + 1) as u64).read_to_end(&mut raw),
+    )
+    .await
+    .context("subscription read timed out")??;
+    anyhow::ensure!(
+        raw.len() <= MAX_SUB_BYTES,
+        "subscription response exceeds {} bytes limit",
+        MAX_SUB_BYTES
+    );
 
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text
@@ -108,7 +123,7 @@ pub async fn fetch_https_body(url: &str) -> Result<String> {
         .ok_or_else(|| anyhow::anyhow!("malformed HTTP response"))?;
     let status_line = head.lines().next().unwrap_or("");
     anyhow::ensure!(
-        status_line.contains(" 200 "),
+        status_line.split_whitespace().nth(1) == Some("200"),
         "subscription HTTP failed: {status_line}"
     );
     let is_chunked = head
@@ -180,8 +195,14 @@ pub fn sync_subscription_body_to_file(body: &str, out_path: &Path) -> Result<usi
     }
     let tmp = out_path.with_extension("toml.tmp");
     {
-        let mut f = fs::File::create(&tmp)?;
-        let _ = fs::set_permissions(&tmp, Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        fs::set_permissions(&tmp, Permissions::from_mode(0o600))?;
         f.write_all(rendered.as_bytes())?;
         f.sync_all()?;
     }
@@ -220,5 +241,6 @@ mod tests {
         assert_eq!(path, "/feed");
 
         assert!(parse_https_url("http://insecure.example.com/sub").is_err());
+        assert!(parse_https_url("https://example.com/sub\r\nX-Evil: 1").is_err());
     }
 }

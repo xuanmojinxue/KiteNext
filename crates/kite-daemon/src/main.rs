@@ -59,6 +59,12 @@ enum Command {
         /// cgroup2 root path (auto-detected if omitted).
         #[arg(long)]
         cgroup: Option<String>,
+        /// Optional TOML config path to resolve custom control.uds_path -> prog_ids.txt.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional explicit prog_ids.txt state file path.
+        #[arg(long)]
+        state_file: Option<PathBuf>,
         /// Emergency override: allow detaching by exact KiteNext prog name+type when prog_ids.txt is missing.
         #[arg(long)]
         force_name_match: bool,
@@ -191,12 +197,21 @@ async fn main() -> Result<()> {
         }
         Command::Detach {
             cgroup,
+            config,
+            state_file,
             force_name_match,
         } => {
             let cg = cgroup
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
-            ebpf_loader::detach_m1_hooks(&cg, force_name_match)?;
+            let derived = state_file.or_else(|| {
+                config.and_then(|p| config::KiteConfig::load(&p).ok()).and_then(|c| {
+                    std::path::Path::new(&c.control.uds_path)
+                        .parent()
+                        .map(|d| d.join("prog_ids.txt"))
+                })
+            });
+            ebpf_loader::detach_m1_hooks(&cg, force_name_match, derived.as_deref())?;
         }
         Command::Packages { filter } => {
             let map = pkg_map::PackageMap::load_default();

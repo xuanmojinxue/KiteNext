@@ -112,7 +112,7 @@ pub fn parse_hysteria2_uri(uri: &str) -> Option<Hysteria2Config> {
     } else {
         (hostport.to_string(), 443)
     };
-    if server.is_empty() || password.is_empty() {
+    if server.is_empty() || password.is_empty() || port == 0 {
         return None;
     }
 
@@ -177,7 +177,7 @@ pub fn parse_vless_reality_uri(uri: &str) -> Option<VlessRealityConfig> {
     } else {
         (hostport.to_string(), 443)
     };
-    if server.is_empty() || uuid.is_empty() {
+    if server.is_empty() || uuid.is_empty() || port == 0 {
         return None;
     }
 
@@ -273,6 +273,12 @@ mod tests {
         assert_eq!(nodes.len(), 1);
         assert_eq!(nodes[0].name.as_deref(), Some("One"));
         assert_eq!(nodes[0].server, "198.51.100.1");
-        assert!(nodes[0].insecure);
+        assert_eq!(nodes[0].insecure, true);
+    }
+
+    #[test]
+    fn rejects_zero_port_nodes() {
+        assert!(parse_hysteria2_uri("hysteria2://pw@203.0.113.10:0#Bad").is_none());
+        assert!(parse_vless_reality_uri("vless://uuid@203.0.113.10:0?security=reality&pbk=abc#Bad").is_none());
     }
 }

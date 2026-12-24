@@ -114,6 +114,39 @@ impl PolicySnapshot {
             .collect()
     }
 
+    /// Compute desired kernel `UID_POLICY` override entries (`uid -> flags`),
+    /// enforcing `AppPin / ProxyPkg (FORCE_PROXY) > DirectPkg / SkipUid (FORCE_DIRECT)`.
+    pub fn kernel_uid_policy_entries(&self, pkgs: &PackageMap) -> Vec<(u32, u32)> {
+        let mut out: HashMap<u32, u32> = HashMap::new();
+        for &uid in &self.skip_uids {
+            out.insert(uid, kite_ebpf_abi::uid_policy::FORCE_DIRECT);
+        }
+        for (uid, pkg) in pkgs.iter() {
+            if self.direct_packages.contains(pkg) {
+                out.insert(uid, kite_ebpf_abi::uid_policy::FORCE_DIRECT);
+            }
+            if self.proxy_packages.contains(pkg) || self.app_pins.contains_key(pkg) {
+                out.insert(uid, kite_ebpf_abi::uid_policy::FORCE_PROXY);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    pub fn kernel_uid_flag_for_uid(&self, uid: u32, pkgs: &PackageMap) -> Option<u32> {
+        if let Some(pkg) = pkgs.get(uid) {
+            if self.app_pins.contains_key(pkg) || self.proxy_packages.contains(pkg) {
+                return Some(kite_ebpf_abi::uid_policy::FORCE_PROXY);
+            }
+            if self.direct_packages.contains(pkg) {
+                return Some(kite_ebpf_abi::uid_policy::FORCE_DIRECT);
+            }
+        }
+        if self.skip_uids.contains(&uid) {
+            return Some(kite_ebpf_abi::uid_policy::FORCE_DIRECT);
+        }
+        None
+    }
+
     /// Return a new PolicySnapshot (epoch + 1) with one package pin added/updated or cleared.
     pub fn with_app_pin(&self, next_epoch: u32, pkg: String, node: Option<String>) -> Self {
         let mut pins = self.app_pins.clone();
