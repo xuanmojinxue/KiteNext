@@ -94,6 +94,8 @@ pub struct PolicyConfig {
     pub background_block_packages: Vec<String>,
     /// Additional unambiguous static IPv4/IPv6 CIDRs allowed in `DirectMap`.
     pub direct_cidrs: Vec<String>,
+    /// Optional path to a newline-delimited CIDR list (`cn_cidrs.txt`) loaded into kernel `DIRECT_V4/V6`.
+    pub direct_cidrs_file: Option<String>,
     /// Domestic domain suffixes routed directly (never overrides `proxy_domains`).
     pub direct_domains: Vec<String>,
     /// Domain suffixes forced through proxy (beats `direct_domains`).

@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
-use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
+use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, MapData, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
 use aya::{Ebpf, Pod};
 use crate::config::{ControlConfig, PolicyConfig, ProxyConfig};
@@ -12,7 +12,10 @@ use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
 use crate::rules::{DomainMatch, DomainRules};
 use crate::sniffer::sniff_domain;
-use crate::uds_ctl::{CtlState, MODE_DIRECT, MODE_GLOBAL, MODE_RULE, RuntimeStats, spawn_uds_server};
+use crate::uds_ctl::{
+    ABSTRACT_CTL_NAME, ConnRecord, CtlState, MODE_DIRECT, MODE_GLOBAL, MODE_RULE, RuntimeStats,
+    spawn_abstract_uds_server, spawn_uds_server,
+};
 use kite_dns::AttributionCache;
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
@@ -20,10 +23,15 @@ use kite_ebpf_abi::{
 };
 use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup, hysteria2::Hysteria2Outbound};
 use std::fs::File;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context as TaskCtx, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
@@ -220,13 +228,39 @@ fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) {
     }
 }
 
-fn seed_static_direct_maps(ebpf: &mut Ebpf) -> Result<()> {
+fn seed_static_direct_maps(ebpf: &mut Ebpf, policy_cfg: &PolicyConfig) -> Result<()> {
     let static_entry = PodDirectEntry(DirectEntry {
         expires_ns: 0,
         epoch: 1,
         flags: 0,
     });
 
+    let mut extra_v4: Vec<([u8; 4], u32)> = Vec::new();
+    let mut extra_v6: Vec<([u8; 16], u32)> = Vec::new();
+    let mut parse_line = |line: &str| {
+        let s = line.split('#').next().unwrap_or("").trim();
+        if let Some((ip_s, p_s)) = s.split_once('/')
+            && let (Ok(ip), Ok(prefix)) = (ip_s.parse::<IpAddr>(), p_s.parse::<u32>())
+        {
+            match ip {
+                IpAddr::V4(v4) if prefix <= 32 => extra_v4.push((v4.octets(), prefix)),
+                IpAddr::V6(v6) if prefix <= 128 => extra_v6.push((v6.octets(), prefix)),
+                _ => {}
+            }
+        }
+    };
+    for c in &policy_cfg.direct_cidrs {
+        parse_line(c);
+    }
+    if let Some(ref path) = policy_cfg.direct_cidrs_file
+        && let Ok(content) = std::fs::read_to_string(path)
+    {
+        for line in content.lines() {
+            parse_line(line);
+        }
+    }
+
+    let mut inserted_v4 = 0usize;
     if let Some(map) = ebpf.map_mut("DIRECT_V4") {
         let mut trie: LpmTrie<_, [u8; 4], PodDirectEntry> = LpmTrie::try_from(map)?;
         for (ip, prefix) in [
@@ -240,8 +274,14 @@ fn seed_static_direct_maps(ebpf: &mut Ebpf) -> Result<()> {
         ] {
             let _ = trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0);
         }
+        for (ip, prefix) in extra_v4 {
+            if trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0).is_ok() {
+                inserted_v4 += 1;
+            }
+        }
     }
 
+    let mut inserted_v6 = 0usize;
     if let Some(map) = ebpf.map_mut("DIRECT_V6") {
         let mut trie: LpmTrie<_, [u8; 16], PodDirectEntry> = LpmTrie::try_from(map)?;
         for (ip, prefix) in [
@@ -252,9 +292,66 @@ fn seed_static_direct_maps(ebpf: &mut Ebpf) -> Result<()> {
         ] {
             let _ = trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0);
         }
+        for (ip, prefix) in extra_v6 {
+            if trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0).is_ok() {
+                inserted_v6 += 1;
+            }
+        }
+    }
+    if inserted_v4 > 0 || inserted_v6 > 0 {
+        info!(v4 = inserted_v4, v6 = inserted_v6, "seeded kernel DIRECT_V4/V6 LPM tries with static CN CIDRs");
     }
 
     Ok(())
+}
+
+/// Real-time streaming byte-counter wrapper around outbound streams so `tx_bytes`
+/// and `rx_bytes` update live mid-connection (not just after EOF).
+struct CountingStream<S> {
+    inner: S,
+    stats: Arc<RuntimeStats>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CountingStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Poll::Ready(Ok(())) = &res {
+            let delta = buf.filled().len().saturating_sub(before) as u64;
+            if delta > 0 {
+                self.stats.rx_bytes.fetch_add(delta, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CountingStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskCtx<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = &res
+            && *n > 0
+        {
+            self.stats.tx_bytes.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskCtx<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 fn meta_to_socket_addr(meta: &SockMeta) -> SocketAddr {
@@ -318,11 +415,11 @@ pub async fn run_m1_test(
     if let Some(ref p) = policy_cfg.proxy_domains_file {
         proxy_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
     }
-    let domain_rules = Arc::new(DomainRules::build(
+    let domain_rules = Arc::new(ArcSwap::from_pointee(DomainRules::build(
         &direct_domains,
         &proxy_domains,
         policy_cfg.direct_cn_defaults,
-    ));
+    )));
     let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();
     let mut primary_hy2: Option<Arc<Hysteria2Outbound>> = None;
     for (idx, h) in proxy_cfg
@@ -452,7 +549,7 @@ pub async fn run_m1_test(
         arr.set(0, &params, 0)?;
     }
 
-    seed_static_direct_maps(&mut ebpf)?;
+    seed_static_direct_maps(&mut ebpf, policy_cfg)?;
 
     if !skip_uids.is_empty()
         && let Some(map) = ebpf.map_mut("UID_POLICY")
@@ -477,9 +574,9 @@ pub async fn run_m1_test(
         );
     }
 
-    // Attach connect4, connect6, sock_ops — aya automatically prefers BPF_LINK
-    // on Linux 5.7+ and falls back to BPF_PROG_ATTACH on older kernels (5.4).
-    let attach_mode = CgroupAttachMode::Single;
+    // Attach connect4, connect6, sock_ops with AllowMultiple so we coexist
+    // cleanly with Android netd on both Linux 5.4 and 6.6.
+    let attach_mode = CgroupAttachMode::AllowMultiple;
     let c4: &mut CgroupSockAddr = ebpf
         .program_mut("kite_connect4")
         .context("missing kite_connect4")?
@@ -514,6 +611,13 @@ pub async fn run_m1_test(
         "M1 eBPF active (connect4 + connect6 + sock_ops); press Ctrl+C or send SIGTERM to detach cleanly"
     );
 
+    // Extract ORIG_DST_TCP map handle once so TCP accept hot path never locks Ebpf.
+    let orig_dst_map: Arc<Mutex<BpfHashMap<MapData, PodHandoverKey, PodMeta>>> = {
+        let raw_map = ebpf
+            .take_map("ORIG_DST_TCP")
+            .context("missing ORIG_DST_TCP map")?;
+        Arc::new(Mutex::new(BpfHashMap::try_from(raw_map)?))
+    };
     let ebpf = Arc::new(Mutex::new(ebpf));
     let mut handles = Vec::new();
     handles.push(net_watcher);
@@ -533,6 +637,7 @@ pub async fn run_m1_test(
     let runtime_stats = Arc::new(RuntimeStats::default());
     let ctl_state = Arc::new(CtlState {
         policy: Arc::clone(&policy),
+        rules: Arc::clone(&domain_rules),
         pkgs: Arc::clone(&pkgs),
         epoch: std::sync::atomic::AtomicU32::new(1),
         tcp_port: actual_port,
@@ -541,12 +646,17 @@ pub async fn run_m1_test(
         mode: Arc::clone(&routing_mode),
         stats: Arc::clone(&runtime_stats),
     });
-    match spawn_uds_server(uds_path, ctl_state).await {
+    match spawn_uds_server(uds_path, Arc::clone(&ctl_state)).await {
         Ok(h) => handles.push(h),
         Err(e) => warn!(path = %uds_path.display(), error = %e, "UDS control server disabled"),
     }
+    #[cfg(target_os = "linux")]
+    match spawn_abstract_uds_server(ABSTRACT_CTL_NAME, ctl_state).await {
+        Ok(h) => handles.push(h),
+        Err(e) => warn!(name = ABSTRACT_CTL_NAME, error = %e, "abstract UDS control server disabled"),
+    }
     for listener in std::iter::once(v4_listener).chain(v6_listener) {
-        let ebpf = Arc::clone(&ebpf);
+        let orig_dst_map = Arc::clone(&orig_dst_map);
         let pkgs = Arc::clone(&pkgs);
         let policy = Arc::clone(&policy);
         let dns_cache = Arc::clone(&dns_cache);
@@ -558,7 +668,7 @@ pub async fn run_m1_test(
             loop {
                 match listener.accept().await {
                     Ok((mut inbound, peer)) => {
-                        let ebpf = Arc::clone(&ebpf);
+                        let orig_dst_map = Arc::clone(&orig_dst_map);
                         let pkgs = Arc::clone(&pkgs);
                         let policy = Arc::clone(&policy);
                         let dns_cache = Arc::clone(&dns_cache);
@@ -568,34 +678,27 @@ pub async fn run_m1_test(
                         let runtime_stats = Arc::clone(&runtime_stats);
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
-                            let meta = {
-                                let mut guard = ebpf.lock().await;
-                                let Some(map) = guard.map_mut("ORIG_DST_TCP") else {
-                                    return;
-                                };
-                                let Ok(mut orig): Result<
-                                    BpfHashMap<_, PodHandoverKey, PodMeta>,
-                                    _,
-                                > = BpfHashMap::try_from(map) else {
-                                    return;
-                                };
-                                let found = orig.get(&key, 0).ok().map(|v| v.0);
-                                if found.is_some() {
-                                    let _ = orig.remove(&key);
+                            let mut meta = None;
+                            for delay_us in [0u64, 50, 200, 500] {
+                                if delay_us > 0 {
+                                    tokio::time::sleep(std::time::Duration::from_micros(delay_us)).await;
                                 }
-                                found
-                            };
+                                let mut orig = orig_dst_map.lock().await;
+                                if let Ok(v) = orig.get(&key, 0) {
+                                    let _ = orig.remove(&key);
+                                    meta = Some(v.0);
+                                    break;
+                                }
+                            }
 
                             let Some(meta) = meta else {
-                                warn!(%peer, "ORIG_DST_TCP miss (possible timing race or non-redirected loopback)");
+                                warn!(%peer, "ORIG_DST_TCP miss (possible non-redirected loopback)");
                                 return;
                             };
                             let target = meta_to_socket_addr(&meta);
                             let snap = policy.load();
                             let (pkg, decision) =
                                 snap.decide_with_packages(&pkgs, meta.uid, target.ip());
-                            // Non-destructively peek the first packet to recover TLS SNI / HTTP Host
-                            // without touching kernel skb buffers or stalling server-first protocols.
                             let mut sniffed: Option<String> = None;
                             if decision == RouteDecision::SafeSlowPath {
                                 let mut peek_buf = [0u8; 1024];
@@ -619,11 +722,12 @@ pub async fn run_m1_test(
                                 None
                             };
                             let domain = sniffed.or(cached_domain);
+                            let rules_snap = domain_rules.load();
                             let domain_match = domain
                                 .as_deref()
-                                .map(|d| domain_rules.match_domain(d))
+                                .map(|d| rules_snap.match_domain(d))
                                 .unwrap_or(DomainMatch::Unmatched);
-                            let cur_mode = routing_mode.load(std::sync::atomic::Ordering::Relaxed);
+                            let cur_mode = routing_mode.load(Ordering::Relaxed);
                             let use_proxy = match cur_mode {
                                 MODE_DIRECT => false,
                                 MODE_GLOBAL => true,
@@ -634,11 +738,12 @@ pub async fn run_m1_test(
                                     (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
                                 },
                             };
+                            let pkg_str = pkg.unwrap_or("<unknown>");
                             info!(
                                 %peer,
                                 %target,
                                 uid = meta.uid,
-                                pkg = pkg.unwrap_or("<unknown>"),
+                                pkg = pkg_str,
                                 domain = domain.as_deref().unwrap_or("<none>"),
                                 ?decision,
                                 ?domain_match,
@@ -658,6 +763,22 @@ pub async fn run_m1_test(
                             } else {
                                 None
                             };
+                            let node_label = selected
+                                .as_ref()
+                                .map(|n| n.name().to_string())
+                                .unwrap_or_else(|| "direct".to_string());
+                            let now_sec = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            runtime_stats.push_conn(ConnRecord {
+                                pkg: pkg_str.to_string(),
+                                domain: domain.clone().unwrap_or_default(),
+                                target: target.to_string(),
+                                route: if use_proxy { "proxy".into() } else { "direct".into() },
+                                node: node_label,
+                                ts: now_sec,
+                            });
                             let result = if let Some(ob) = selected {
                                 ob.connect_tcp(dial_target).await
                             } else {
@@ -666,13 +787,14 @@ pub async fn run_m1_test(
                                     .await
                             };
                             match result {
-                                Ok(mut outbound) => {
-                                    runtime_stats.active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    if let Ok((tx, rx)) = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
-                                        runtime_stats.tx_bytes.fetch_add(tx, std::sync::atomic::Ordering::Relaxed);
-                                        runtime_stats.rx_bytes.fetch_add(rx, std::sync::atomic::Ordering::Relaxed);
-                                    }
-                                    runtime_stats.active_conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                Ok(outbound) => {
+                                    runtime_stats.active_conns.fetch_add(1, Ordering::Relaxed);
+                                    let mut counted = CountingStream {
+                                        inner: outbound,
+                                        stats: Arc::clone(&runtime_stats),
+                                    };
+                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut counted).await;
+                                    runtime_stats.active_conns.fetch_sub(1, Ordering::Relaxed);
                                 }
                                 Err(e) => {
                                     warn!(%target, ?decision, error = %format!("{e:#}"), "outbound connect failed");

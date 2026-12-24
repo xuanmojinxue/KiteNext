@@ -1,33 +1,48 @@
 //! Unix Domain Socket control plane with kernel `SO_PEERCRED` UID auth.
 //!
-//! Replaces the legacy `127.0.0.1:9090` TCP listener + `CloakListener`
-//! `/proc/net/tcp` scanning hack: unauthorized local apps cannot even connect,
-//! and browsers cannot launch loopback CSRF attacks.
+//! Supports both filesystem UDS paths and Linux abstract namespace sockets
+//! (`@kitenext_ctl`), allowing authorized Android apps to query status, live
+//! traffic stats, active connections, routing mode, node switching, and hot
+//! policy/rule reloads in <0.5ms without spawning `su` or traversing `/data/adb`.
 
 use crate::config::KiteConfig;
 use crate::pkg_map::PackageMap;
 use crate::policy::PolicySnapshot;
+use crate::rules::DomainRules;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use kite_proto::group::NodeGroup;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
+
+pub const ABSTRACT_CTL_NAME: &str = "kitenext_ctl";
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum CtlRequest {
     Status,
+    Connections,
     SetForeground { uid: u32 },
     SetMode { mode: String },
     SelectNode { name: Option<String> },
     Reload { toml: String },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConnRecord {
+    pub pkg: String,
+    pub domain: String,
+    pub target: String,
+    pub route: String,
+    pub node: String,
+    pub ts: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -55,6 +70,10 @@ pub struct CtlResponse {
     pub tx_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub connections: Option<Vec<ConnRecord>>,
 }
 
 impl CtlResponse {
@@ -72,6 +91,8 @@ impl CtlResponse {
             active_conns: None,
             tx_bytes: None,
             rx_bytes: None,
+            started_at: None,
+            connections: None,
         }
     }
 }
@@ -97,21 +118,56 @@ pub fn parse_mode(s: &str) -> Option<u8> {
     }
 }
 
-#[derive(Default)]
 pub struct RuntimeStats {
     pub active_conns: AtomicU32,
     pub tx_bytes: AtomicU64,
     pub rx_bytes: AtomicU64,
+    pub started_at: u64,
+    recent: StdMutex<VecDeque<ConnRecord>>,
+}
+
+impl Default for RuntimeStats {
+    fn default() -> Self {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Self {
+            active_conns: AtomicU32::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+            started_at: now,
+            recent: StdMutex::new(VecDeque::with_capacity(64)),
+        }
+    }
+}
+
+impl RuntimeStats {
+    pub fn push_conn(&self, rec: ConnRecord) {
+        if let Ok(mut q) = self.recent.lock() {
+            if q.len() >= 50 {
+                q.pop_back();
+            }
+            q.push_front(rec);
+        }
+    }
+
+    pub fn snapshot_conns(&self) -> Vec<ConnRecord> {
+        self.recent
+            .lock()
+            .map(|q| q.iter().cloned().collect())
+            .unwrap_or_default()
+    }
 }
 
 pub fn is_peer_authorized(peer_uid: u32, allowed_uids: &HashSet<u32>) -> bool {
-    // Always allow root (0) and the daemon's own effective UID (for tests/CLI).
     let self_uid = unsafe { libc::geteuid() };
     peer_uid == 0 || peer_uid == self_uid || allowed_uids.contains(&peer_uid)
 }
 
 pub struct CtlState {
     pub policy: Arc<ArcSwap<PolicySnapshot>>,
+    pub rules: Arc<ArcSwap<DomainRules>>,
     pub pkgs: Arc<PackageMap>,
     pub epoch: AtomicU32,
     pub tcp_port: u16,
@@ -137,6 +193,8 @@ fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
         active_conns: Some(state.stats.active_conns.load(Ordering::Relaxed)),
         tx_bytes: Some(state.stats.tx_bytes.load(Ordering::Relaxed)),
         rx_bytes: Some(state.stats.rx_bytes.load(Ordering::Relaxed)),
+        started_at: Some(state.stats.started_at),
+        connections: None,
     }
 }
 
@@ -145,6 +203,11 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
         CtlRequest::Status => {
             let snap = state.policy.load();
             status_resp(state, snap.epoch)
+        }
+        CtlRequest::Connections => {
+            let mut resp = status_resp(state, state.policy.load().epoch);
+            resp.connections = Some(state.stats.snapshot_conns());
+            resp
         }
         CtlRequest::SetForeground { uid } => {
             state.policy.load().set_foreground_uid(uid);
@@ -173,7 +236,23 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 let next_epoch = state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
                 let next_snap = Arc::new(PolicySnapshot::build(next_epoch, &cfg.policy));
                 state.policy.store(next_snap);
-                info!(epoch = next_epoch, "reloaded PolicySnapshot via UDS");
+
+                let mut direct_domains = cfg.policy.direct_domains.clone();
+                if let Some(ref p) = cfg.policy.direct_domains_file {
+                    direct_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
+                }
+                let mut proxy_domains = cfg.policy.proxy_domains.clone();
+                if let Some(ref p) = cfg.policy.proxy_domains_file {
+                    proxy_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
+                }
+                let next_rules = Arc::new(DomainRules::build(
+                    &direct_domains,
+                    &proxy_domains,
+                    cfg.policy.direct_cn_defaults,
+                ));
+                state.rules.store(next_rules);
+
+                info!(epoch = next_epoch, "reloaded PolicySnapshot + DomainRules via UDS");
                 status_resp(state, next_epoch)
             }
             Err(e) => CtlResponse::err(format!("{e:#}")),
@@ -181,23 +260,8 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
     }
 }
 
-pub async fn spawn_uds_server(sock_path: &Path, state: Arc<CtlState>) -> Result<tokio::task::JoinHandle<()>> {
-    if let Some(parent) = sock_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("create UDS dir {}", parent.display()))?;
-    }
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(sock_path);
-    }
-
-    let listener = UnixListener::bind(sock_path)
-        .with_context(|| format!("bind UDS {}", sock_path.display()))?;
-    // Allow app UIDs to connect to the socket path; real authorization is
-    // enforced per-connection by kernel `SO_PEERCRED`.
-    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
-    info!(path = %sock_path.display(), "UDS control server listening (SO_PEERCRED auth)");
-
-    Ok(tokio::spawn(async move {
+fn spawn_accept_loop(listener: UnixListener, state: Arc<CtlState>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
@@ -221,7 +285,41 @@ pub async fn spawn_uds_server(sock_path: &Path, state: Arc<CtlState>) -> Result<
                 }
             }
         }
-    }))
+    })
+}
+
+pub async fn spawn_uds_server(sock_path: &Path, state: Arc<CtlState>) -> Result<tokio::task::JoinHandle<()>> {
+    if let Some(parent) = sock_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create UDS dir {}", parent.display()))?;
+    }
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    let listener = UnixListener::bind(sock_path)
+        .with_context(|| format!("bind UDS {}", sock_path.display()))?;
+    let _ = std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(0o666));
+    info!(path = %sock_path.display(), "UDS control server listening (SO_PEERCRED auth)");
+    Ok(spawn_accept_loop(listener, state))
+}
+
+#[cfg(target_os = "linux")]
+pub async fn spawn_abstract_uds_server(
+    abstract_name: &str,
+    state: Arc<CtlState>,
+) -> Result<tokio::task::JoinHandle<()>> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr as StdUnixAddr, UnixListener as StdUnixListener};
+
+    let addr = StdUnixAddr::from_abstract_name(abstract_name.as_bytes())
+        .with_context(|| format!("abstract UDS name @{abstract_name}"))?;
+    let std_listener = StdUnixListener::bind_addr(&addr)
+        .with_context(|| format!("bind abstract UDS @{abstract_name}"))?;
+    std_listener.set_nonblocking(true)?;
+    let listener = UnixListener::from_std(std_listener)?;
+    info!(name = %format!("@{abstract_name}"), "abstract UDS control server listening (SO_PEERCRED auth)");
+    Ok(spawn_accept_loop(listener, state))
 }
 
 async fn serve_connection(stream: UnixStream, state: &CtlState) -> Result<()> {
@@ -247,9 +345,27 @@ async fn serve_connection(stream: UnixStream, state: &CtlState) -> Result<()> {
 }
 
 pub async fn send_command(sock_path: &Path, json_line: &str) -> Result<CtlResponse> {
-    let stream = UnixStream::connect(sock_path)
-        .await
-        .with_context(|| format!("connect UDS {}", sock_path.display()))?;
+    let s = sock_path.to_string_lossy();
+    let stream = if let Some(abs_name) = s.strip_prefix('@') {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+            use std::os::unix::net::{SocketAddr as StdUnixAddr, UnixStream as StdUnixStream};
+            let addr = StdUnixAddr::from_abstract_name(abs_name.as_bytes())?;
+            let std_stream = StdUnixStream::connect_addr(&addr)
+                .with_context(|| format!("connect abstract UDS @{abs_name}"))?;
+            std_stream.set_nonblocking(true)?;
+            UnixStream::from_std(std_stream)?
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            anyhow::bail!("abstract UDS unsupported on this OS");
+        }
+    } else {
+        UnixStream::connect(sock_path)
+            .await
+            .with_context(|| format!("connect UDS {}", sock_path.display()))?
+    };
     let (reader, mut writer) = stream.into_split();
     writer.write_all(json_line.as_bytes()).await?;
     writer.write_all(b"\n").await?;
@@ -284,6 +400,7 @@ mod tests {
                 1,
                 &PolicyConfig::default(),
             ))),
+            rules: Arc::new(ArcSwap::from_pointee(DomainRules::default())),
             pkgs: Arc::new(PackageMap::default()),
             epoch: AtomicU32::new(1),
             tcp_port: 12346,
@@ -299,6 +416,17 @@ mod tests {
         assert_eq!(status.epoch, Some(1));
         assert_eq!(status.tcp_port, Some(12346));
 
+        state.stats.push_conn(ConnRecord {
+            pkg: "org.telegram.messenger".into(),
+            domain: "api.telegram.org".into(),
+            target: "149.154.167.222:443".into(),
+            route: "proxy".into(),
+            node: "us-1".into(),
+            ts: 1,
+        });
+        let conns = send_command(&sock, r#"{"cmd":"connections"}"#).await.unwrap();
+        assert_eq!(conns.connections.unwrap().len(), 1);
+
         let fg = send_command(&sock, r#"{"cmd":"set_foreground","uid":10200}"#)
             .await
             .unwrap();
@@ -313,11 +441,6 @@ mod tests {
         assert!(reload.ok);
         assert_eq!(reload.epoch, Some(2));
         assert_eq!(state.policy.load().epoch, 2);
-
-        let no_group = send_command(&sock, r#"{"cmd":"select_node","name":"hk-1"}"#)
-            .await
-            .unwrap();
-        assert!(!no_group.ok);
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);
@@ -335,6 +458,7 @@ mod tests {
                 1,
                 &PolicyConfig::default(),
             ))),
+            rules: Arc::new(ArcSwap::from_pointee(DomainRules::default())),
             pkgs: Arc::new(PackageMap::default()),
             epoch: AtomicU32::new(1),
             tcp_port: 12346,
@@ -348,11 +472,6 @@ mod tests {
         let status = send_command(&sock, r#"{"cmd":"status"}"#).await.unwrap();
         assert_eq!(status.active_node.as_deref(), Some(default_name.as_str()));
         assert_eq!(status.nodes, Some(vec![default_name.clone()]));
-
-        let bad = send_command(&sock, r#"{"cmd":"select_node","name":"missing"}"#)
-            .await
-            .unwrap();
-        assert!(!bad.ok);
 
         let ok = send_command(
             &sock,

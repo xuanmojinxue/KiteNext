@@ -147,12 +147,18 @@ fn decode_chunked(body: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Pull a subscription, preserve existing `[listen]`/`[policy]`/`[control]`,
+/// Pull a subscription over HTTPS, preserve existing `[listen]`/`[policy]`/`[control]`,
 /// and atomically write the updated `TOML` config (mode `0600`).
 pub async fn sync_subscription_to_file(url: &str, out_path: &Path) -> Result<usize> {
     let body = fetch_https_body(url).await?;
-    let nodes = parse_subscription_hysteria2(&body)?;
-    let reality_nodes = parse_subscription_vless_reality(&body)?;
+    sync_subscription_body_to_file(&body, out_path)
+}
+
+/// Parse an already-fetched subscription body (e.g. downloaded by Android Java
+/// `HttpURLConnection` using native `netd` DNS) and atomically update `out_path` (`0600`).
+pub fn sync_subscription_body_to_file(body: &str, out_path: &Path) -> Result<usize> {
+    let nodes = parse_subscription_hysteria2(body)?;
+    let reality_nodes = parse_subscription_vless_reality(body)?;
     anyhow::ensure!(
         !nodes.is_empty() || !reality_nodes.is_empty(),
         "subscription contained 0 Hysteria2 / VLESS Reality nodes"

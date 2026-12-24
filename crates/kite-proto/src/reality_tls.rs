@@ -806,10 +806,19 @@ impl crate::Outbound for VlessRealityOutbound {
         let uuid = self.uuid;
         let params = self.params.clone();
         Box::pin(async move {
-            let tcp = TcpStream::connect((server.as_str(), port))
-                .await
-                .with_context(|| format!("connect VLESS Reality {server}:{port}"))?;
-            let mut tls = RealityTlsStream::connect(tcp, &params).await?;
+            let tcp = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                TcpStream::connect((server.as_str(), port)),
+            )
+            .await
+            .with_context(|| format!("connect VLESS Reality {server}:{port} timed out"))?
+            .with_context(|| format!("connect VLESS Reality {server}:{port}"))?;
+            let mut tls = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                RealityTlsStream::connect(tcp, &params),
+            )
+            .await
+            .with_context(|| format!("REALITY handshake {server}:{port} timed out"))??;
             let hdr = encode_vless_reality_header(&uuid, &target, params.flow.as_deref())?;
             tls.write_all(&hdr).await.context("send VLESS Reality header")?;
             tls.flush().await.context("flush VLESS Reality header")?;
@@ -974,14 +983,25 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VisionStream<S> {
         }
         let chunk = &buf[..buf.len().min(8192)];
         this.tx_buf.clear();
-        if !this.tx_started {
+        let pad_len: usize = if !this.tx_started {
             this.tx_buf.extend_from_slice(&this.uuid);
             this.tx_started = true;
-        }
+            // First uplink packet: add randomized Vision padding (24..88 bytes) to mask ClientHello size.
+            let mut r = [0u8; 1];
+            let _ = SystemRandom::new().fill(&mut r);
+            24 + (r[0] as usize % 64)
+        } else {
+            0
+        };
         this.tx_buf.push(VISION_CMD_CONTINUE);
         this.tx_buf.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
-        this.tx_buf.extend_from_slice(&0u16.to_be_bytes()); // pad_len = 0
+        this.tx_buf.extend_from_slice(&(pad_len as u16).to_be_bytes());
         this.tx_buf.extend_from_slice(chunk);
+        if pad_len > 0 {
+            let start = this.tx_buf.len();
+            this.tx_buf.resize(start + pad_len, 0);
+            let _ = SystemRandom::new().fill(&mut this.tx_buf[start..]);
+        }
         this.tx_pos = 0;
 
         while this.tx_pos < this.tx_buf.len() {

@@ -92,11 +92,14 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         timeout: u64,
     },
-    /// Fetch an HTTPS subscription and atomically update Hysteria2 nodes in a TOML config.
+    /// Fetch an HTTPS subscription (or read a local body via --from-file) and atomically update nodes in a TOML config.
     SyncSub {
-        /// HTTPS subscription URL.
+        /// HTTPS subscription URL (optional if --from-file is supplied).
         #[arg(long)]
-        url: String,
+        url: Option<String>,
+        /// Local file containing raw or base64 subscription content (e.g. downloaded via Android Java).
+        #[arg(long)]
+        from_file: Option<PathBuf>,
         /// Target TOML config file (preserves [listen]/[policy]/[control]).
         #[arg(long)]
         out: PathBuf,
@@ -280,9 +283,16 @@ async fn main() -> Result<()> {
                 }
             }
         }
-        Command::SyncSub { url, out } => {
-            let count = sub_sync::sync_subscription_to_file(&url, &out).await?;
-            println!("synced {count} Hysteria2 node(s) into {}", out.display());
+        Command::SyncSub { url, from_file, out } => {
+            let count = if let Some(path) = from_file {
+                let body = std::fs::read_to_string(&path)?;
+                sub_sync::sync_subscription_body_to_file(&body, &out)?
+            } else if let Some(u) = url {
+                sub_sync::sync_subscription_to_file(&u, &out).await?
+            } else {
+                anyhow::bail!("either --url or --from-file is required");
+            };
+            println!("synced {count} node(s) into {}", out.display());
         }
         Command::Info => {
             println!("kite-next v{}", env!("CARGO_PKG_VERSION"));
