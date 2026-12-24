@@ -1,0 +1,25 @@
+[package]
+name = "kite-ebpf"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+authors = ["xuanmojinxue"]
+
+[dependencies]
+aya-ebpf = "0.3"
+aya-ebpf-bindings = "0.3"
+kite-ebpf-abi = { path = "../kite-ebpf-abi" }
+
+[[bin]]
+name = "kite-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+opt-level = 2
+
+[workspace]

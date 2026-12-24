@@ -1,0 +1,119 @@
+mod ebpf_loader;
+mod probe;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "kite-next",
+    version,
+    about = "Kite v2 next-generation transparent proxy daemon (M1 Android probe & eBPF handover)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Probe kernel capabilities, Android netd legacy cgroup hooks, and TPROXY support.
+    Probe {
+        /// Output machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Load M1 eBPF object, attach cgroup/sock_ops hooks, and run direct TCP handover relay.
+    M1Test {
+        /// Path to compiled `kite-ebpf` ELF object.
+        #[arg(long)]
+        bpf: PathBuf,
+        /// cgroup2 root path (auto-detected if omitted).
+        #[arg(long)]
+        cgroup: Option<String>,
+        /// Loopback TCP proxy port (0 = ephemeral).
+        #[arg(long, default_value_t = 12346)]
+        port: u16,
+        /// UIDs to bypass directly (repeatable, e.g. `--skip-uid 10218`).
+        #[arg(long = "skip-uid")]
+        skip_uids: Vec<u32>,
+    },
+    /// Detach M1 cgroup hooks (Fail-Safe recovery on Linux < 5.7 after kill -9).
+    Detach {
+        /// cgroup2 root path (auto-detected if omitted).
+        #[arg(long)]
+        cgroup: Option<String>,
+    },
+    /// Print build version and ABI sizes.
+    Info,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Probe { json } => {
+            let report = probe::run_probe();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("KiteNext M1 Kernel Probe");
+                println!("  kernel:       {} ({}.{})", report.kernel_release, report.kernel_major, report.kernel_minor);
+                println!("  android:      {}", report.is_android);
+                println!("  euid:         {}", report.uid);
+                println!("  cgroup2:      {}", report.cgroup2_path.as_deref().unwrap_or("<none>"));
+                println!("  packages.list:{}", if report.packages_list_readable { " readable" } else { " unavailable" });
+                println!("  tproxy v4/v6: {}/{}", report.tproxy_ipv4_ok, report.tproxy_ipv6_ok);
+                println!("  origdst udp:  {}", report.udp_recv_orig_dst_ok);
+                println!("  recommended:  {:?}", report.recommended_backend);
+                for h in &report.cgroup_hooks {
+                    println!(
+                        "  hook {:<12} queryable={} count={} flags={:#x} legacy={} {}",
+                        h.name,
+                        h.queryable,
+                        h.prog_count,
+                        h.attach_flags,
+                        h.is_legacy_single,
+                        h.error.as_deref().unwrap_or("")
+                    );
+                }
+                for w in &report.warnings {
+                    println!("  warning: {w}");
+                }
+            }
+        }
+        Command::M1Test {
+            bpf,
+            cgroup,
+            port,
+            skip_uids,
+        } => {
+            let cg = cgroup
+                .or_else(probe::find_cgroup2_root)
+                .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
+            ebpf_loader::run_m1_test(&bpf, &cg, port, &skip_uids).await?;
+        }
+        Command::Detach { cgroup } => {
+            let cg = cgroup
+                .or_else(probe::find_cgroup2_root)
+                .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
+            ebpf_loader::detach_m1_hooks(&cg)?;
+        }
+        Command::Info => {
+            println!("kite-next v{}", env!("CARGO_PKG_VERSION"));
+            println!("  abi.KiteParams     = {}B", core::mem::size_of::<kite_ebpf_abi::KiteParams>());
+            println!("  abi.SockMeta       = {}B", core::mem::size_of::<kite_ebpf_abi::SockMeta>());
+            println!("  abi.TcpHandoverKey = {}B", core::mem::size_of::<kite_ebpf_abi::TcpHandoverKey>());
+            println!("  abi.DirectEntry    = {}B", core::mem::size_of::<kite_ebpf_abi::DirectEntry>());
+        }
+    }
+    Ok(())
+}

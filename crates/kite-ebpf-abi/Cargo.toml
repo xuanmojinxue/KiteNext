@@ -1,0 +1,10 @@
+[package]
+name = "kite-ebpf-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[features]
+default = []
+std = []

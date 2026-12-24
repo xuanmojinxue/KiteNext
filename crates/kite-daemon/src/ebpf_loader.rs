@@ -1,0 +1,480 @@
+//! M1 eBPF loader, targeted Android `netd` legacy hook upgrade, Fail-Safe
+//! attachment guard, and TCP `ORIG_DST_TCP` handover verification relay.
+
+use anyhow::{Context, Result};
+use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
+use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
+use aya::{Ebpf, Pod};
+use kite_ebpf_abi::{
+    AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
+    TcpHandoverKey, uid_policy,
+};
+use std::fs::File;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
+use std::sync::Arc;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Mutex;
+use tracing::{debug, info, warn};
+
+// Stable Linux UAPI constants.
+const BPF_CGROUP_SOCK_OPS: u32 = 3;
+const BPF_CGROUP_INET4_CONNECT: u32 = 10;
+const BPF_CGROUP_INET6_CONNECT: u32 = 11;
+const BPF_PROG_QUERY: libc::c_long = 16;
+const BPF_PROG_ATTACH: libc::c_long = 8;
+const BPF_PROG_DETACH: libc::c_long = 9;
+const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
+const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodParams(KiteParams);
+unsafe impl Pod for PodParams {}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodMeta(SockMeta);
+unsafe impl Pod for PodMeta {}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodHandoverKey(TcpHandoverKey);
+unsafe impl Pod for PodHandoverKey {}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+struct PodDirectEntry(DirectEntry);
+unsafe impl Pod for PodDirectEntry {}
+
+#[repr(C)]
+struct BpfAttrQuery {
+    target_fd: u32,
+    attach_type: u32,
+    query_flags: u32,
+    attach_flags: u32,
+    prog_ids: u64,
+    prog_cnt: u32,
+    _pad: [u8; 100],
+}
+
+#[repr(C)]
+struct BpfAttrAttach {
+    target_fd: u32,
+    attach_bpf_fd: u32,
+    attach_type: u32,
+    attach_flags: u32,
+    replace_bpf_fd: u32,
+    _pad: [u8; 108],
+}
+
+#[repr(C)]
+struct BpfAttrGetId {
+    id: u32,
+    next_id: u32,
+    open_flags: u32,
+    _pad: [u8; 116],
+}
+
+fn bpf_syscall<T>(cmd: libc::c_long, attr: &mut T) -> Result<i64> {
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_bpf,
+            cmd,
+            attr as *mut T,
+            std::mem::size_of::<T>(),
+        )
+    };
+    if rc < 0 {
+        Err(std::io::Error::last_os_error().into())
+    } else {
+        Ok(rc as i64)
+    }
+}
+
+/// Detach all programs from KiteNext's 3 M1 cgroup hooks (`connect4`,
+/// `connect6`, `sock_ops`). Used as Fail-Safe recovery after `kill -9` on
+/// kernels older than Linux 5.7 (which lack auto-detaching cgroup `BPF_LINK`).
+pub fn detach_m1_hooks(cgroup_path: &str) -> Result<()> {
+    let cgroup_file =
+        File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
+    let cgroup_fd = cgroup_file.as_raw_fd() as u32;
+    let hooks = [
+        ("connect4", BPF_CGROUP_INET4_CONNECT),
+        ("connect6", BPF_CGROUP_INET6_CONNECT),
+        ("sock_ops", BPF_CGROUP_SOCK_OPS),
+    ];
+
+    for (name, attach_type) in hooks {
+        let mut prog_ids = [0u32; 16];
+        let mut qattr: BpfAttrQuery = unsafe { std::mem::zeroed() };
+        qattr.target_fd = cgroup_fd;
+        qattr.attach_type = attach_type;
+        qattr.prog_cnt = prog_ids.len() as u32;
+        qattr.prog_ids = prog_ids.as_mut_ptr() as u64;
+        if let Err(e) = bpf_syscall(BPF_PROG_QUERY, &mut qattr) {
+            warn!(hook = name, error = %e, "query failed");
+            continue;
+        }
+        let count = (qattr.prog_cnt as usize).min(prog_ids.len());
+        for &id in &prog_ids[..count] {
+            let mut gattr: BpfAttrGetId = unsafe { std::mem::zeroed() };
+            gattr.id = id;
+            if let Ok(fd) = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr) {
+                let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
+                let mut dattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
+                dattr.target_fd = cgroup_fd;
+                dattr.attach_bpf_fd = owned.as_raw_fd() as u32;
+                dattr.attach_type = attach_type;
+                match bpf_syscall(BPF_PROG_DETACH, &mut dattr) {
+                    Ok(_) => info!(hook = name, prog_id = id, "detached"),
+                    Err(e) => warn!(hook = name, prog_id = id, error = %e, "detach failed"),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Upgrade ONLY the 3 cgroup attach types KiteNext M1 uses (`connect4`,
+/// `connect6`, `sock_ops`) from legacy single-prog (`attach_flags == 0`) to
+/// `BPF_F_ALLOW_MULTI`. Never touches `bind4/6`, `sock_release`, etc.
+fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) {
+    let cgroup_fd = cgroup_file.as_raw_fd() as u32;
+    let hooks = [
+        ("connect4", BPF_CGROUP_INET4_CONNECT),
+        ("connect6", BPF_CGROUP_INET6_CONNECT),
+        ("sock_ops", BPF_CGROUP_SOCK_OPS),
+    ];
+
+    for (name, attach_type) in hooks {
+        let mut prog_ids = [0u32; 16];
+        let mut qattr: BpfAttrQuery = unsafe { std::mem::zeroed() };
+        qattr.target_fd = cgroup_fd;
+        qattr.attach_type = attach_type;
+        qattr.prog_cnt = prog_ids.len() as u32;
+        qattr.prog_ids = prog_ids.as_mut_ptr() as u64;
+        if bpf_syscall(BPF_PROG_QUERY, &mut qattr).is_err() {
+            continue;
+        }
+        let count = (qattr.prog_cnt as usize).min(prog_ids.len());
+        let flags = qattr.attach_flags;
+        if count == 0 || (flags & BPF_F_ALLOW_MULTI) != 0 {
+            continue;
+        }
+
+        let mut fds: Vec<(u32, OwnedFd)> = Vec::with_capacity(count);
+        for &id in &prog_ids[..count] {
+            let mut gattr: BpfAttrGetId = unsafe { std::mem::zeroed() };
+            gattr.id = id;
+            if let Ok(fd) = bpf_syscall(BPF_PROG_GET_FD_BY_ID, &mut gattr) {
+                fds.push((id, unsafe { OwnedFd::from_raw_fd(fd as i32) }));
+            }
+        }
+        if fds.len() != count {
+            warn!(
+                hook = name,
+                expected = count,
+                got = fds.len(),
+                "cannot hold all legacy prog FDs; skipping upgrade to avoid dropping netd hooks"
+            );
+            continue;
+        }
+
+        // Detach and immediately re-attach with BPF_F_ALLOW_MULTI.
+        for (id, fd) in &fds {
+            let mut dattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
+            dattr.target_fd = cgroup_fd;
+            dattr.attach_bpf_fd = fd.as_raw_fd() as u32;
+            dattr.attach_type = attach_type;
+            if let Err(e) = bpf_syscall(BPF_PROG_DETACH, &mut dattr) {
+                warn!(hook = name, prog_id = id, error = %e, "detach legacy hook failed");
+            }
+        }
+        for (id, fd) in &fds {
+            let mut aattr: BpfAttrAttach = unsafe { std::mem::zeroed() };
+            aattr.target_fd = cgroup_fd;
+            aattr.attach_bpf_fd = fd.as_raw_fd() as u32;
+            aattr.attach_type = attach_type;
+            aattr.attach_flags = BPF_F_ALLOW_MULTI;
+            if let Err(e) = bpf_syscall(BPF_PROG_ATTACH, &mut aattr) {
+                warn!(hook = name, prog_id = id, error = %e, "reattach with ALLOW_MULTI failed");
+            }
+        }
+        info!(
+            hook = name,
+            upgraded = fds.len(),
+            "upgraded Android netd legacy cgroup hook to BPF_F_ALLOW_MULTI"
+        );
+    }
+}
+
+fn seed_static_direct_maps(ebpf: &mut Ebpf) -> Result<()> {
+    let static_entry = PodDirectEntry(DirectEntry {
+        expires_ns: 0,
+        epoch: 1,
+        flags: 0,
+    });
+
+    if let Some(map) = ebpf.map_mut("DIRECT_V4") {
+        let mut trie: LpmTrie<_, [u8; 4], PodDirectEntry> = LpmTrie::try_from(map)?;
+        for (ip, prefix) in [
+            ([10u8, 0, 0, 0], 8u32),
+            ([100, 64, 0, 0], 10),
+            ([127, 0, 0, 0], 8),
+            ([169, 254, 0, 0], 16),
+            ([172, 16, 0, 0], 12),
+            ([192, 168, 0, 0], 16),
+            ([224, 0, 0, 0], 4),
+        ] {
+            let _ = trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0);
+        }
+    }
+
+    if let Some(map) = ebpf.map_mut("DIRECT_V6") {
+        let mut trie: LpmTrie<_, [u8; 16], PodDirectEntry> = LpmTrie::try_from(map)?;
+        for (ip, prefix) in [
+            (Ipv6Addr::LOCALHOST.octets(), 128u32),
+            ([0xfc, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 7),
+            ([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 10),
+            ([0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 8),
+        ] {
+            let _ = trie.insert(&LpmKey::new(prefix, ip), &static_entry, 0);
+        }
+    }
+
+    Ok(())
+}
+
+fn meta_to_socket_addr(meta: &SockMeta) -> SocketAddr {
+    if meta.family == AF_INET_VALUE {
+        let ip = Ipv4Addr::new(
+            meta.orig_dst[0],
+            meta.orig_dst[1],
+            meta.orig_dst[2],
+            meta.orig_dst[3],
+        );
+        SocketAddr::new(IpAddr::V4(ip), meta.orig_port)
+    } else if (meta.flags & kite_ebpf_abi::sock_flags::V4_MAPPED) != 0 {
+        let ip = Ipv4Addr::new(
+            meta.orig_dst[12],
+            meta.orig_dst[13],
+            meta.orig_dst[14],
+            meta.orig_dst[15],
+        );
+        SocketAddr::new(IpAddr::V4(ip), meta.orig_port)
+    } else {
+        let ip = Ipv6Addr::from(meta.orig_dst);
+        SocketAddr::new(IpAddr::V6(ip), meta.orig_port)
+    }
+}
+
+fn build_handover_key(peer: SocketAddr, proxy_port: u16) -> PodHandoverKey {
+    let mut src_ip = [0u8; 16];
+    let family = match peer.ip() {
+        IpAddr::V4(v4) => {
+            src_ip[0..4].copy_from_slice(&v4.octets());
+            AF_INET_VALUE
+        }
+        IpAddr::V6(v6) => {
+            src_ip = v6.octets();
+            AF_INET6_VALUE
+        }
+    };
+    PodHandoverKey(TcpHandoverKey {
+        src_ip,
+        src_port: peer.port(),
+        proxy_port,
+        family,
+        _pad: 0,
+    })
+}
+
+pub async fn run_m1_test(
+    bpf_path: &Path,
+    cgroup_path: &str,
+    listen_port: u16,
+    skip_uids: &[u32],
+) -> Result<()> {
+    let v4_listener = TcpListener::bind(("127.0.0.1", listen_port))
+        .await
+        .with_context(|| format!("bind 127.0.0.1:{listen_port}"))?;
+    let v6_listener = TcpListener::bind(("::1", listen_port))
+        .await
+        .ok();
+    let actual_port = v4_listener.local_addr()?.port();
+    info!(
+        port = actual_port,
+        v6 = v6_listener.is_some(),
+        "M1 TCP handover listeners bound"
+    );
+
+    let bpf_bytes = std::fs::read(bpf_path)
+        .with_context(|| format!("read eBPF object {}", bpf_path.display()))?;
+    let mut ebpf = Ebpf::load(&bpf_bytes).context("load eBPF object into kernel")?;
+
+    // Push runtime parameters (tgid = self for loop-free bypass).
+    let params = PodParams(KiteParams {
+        kite_pid: std::process::id(),
+        tcp_proxy_port: actual_port,
+        udp_tproxy_port: 0,
+        bypass_mark: DEFAULT_BYPASS_MARK,
+        enabled: 1,
+        policy_epoch: 1,
+        _pad: 0,
+    });
+    if let Some(map) = ebpf.map_mut("PARAMS") {
+        let mut arr: Array<_, PodParams> = Array::try_from(map)?;
+        arr.set(0, &params, 0)?;
+    }
+
+    seed_static_direct_maps(&mut ebpf)?;
+
+    if !skip_uids.is_empty()
+        && let Some(map) = ebpf.map_mut("UID_POLICY")
+    {
+        let mut uid_map: BpfHashMap<_, u32, u32> = BpfHashMap::try_from(map)?;
+        for &uid in skip_uids {
+            uid_map.insert(&uid, &uid_policy::FORCE_DIRECT, 0)?;
+            info!(uid, "added UID to FORCE_DIRECT bypass");
+        }
+    }
+
+    let cgroup_file =
+        File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
+    upgrade_legacy_cgroup_hooks(&cgroup_file);
+
+    // Attach connect4, connect6, sock_ops — aya automatically prefers BPF_LINK
+    // on Linux 5.7+ and falls back to BPF_PROG_ATTACH on older kernels (5.4).
+    let attach_mode = CgroupAttachMode::Single;
+    let c4: &mut CgroupSockAddr = ebpf
+        .program_mut("kite_connect4")
+        .context("missing kite_connect4")?
+        .try_into()?;
+    c4.load().context("load kite_connect4")?;
+    let c4_link = c4
+        .attach(&cgroup_file, attach_mode)
+        .context("attach kite_connect4")?;
+
+    let c6: &mut CgroupSockAddr = ebpf
+        .program_mut("kite_connect6")
+        .context("missing kite_connect6")?
+        .try_into()?;
+    c6.load().context("load kite_connect6")?;
+    let c6_link = c6
+        .attach(&cgroup_file, attach_mode)
+        .context("attach kite_connect6")?;
+
+    let so: &mut SockOps = ebpf
+        .program_mut("kite_sock_ops")
+        .context("missing kite_sock_ops")?
+        .try_into()?;
+    so.load().context("load kite_sock_ops")?;
+    let so_link = so
+        .attach(&cgroup_file, attach_mode)
+        .context("attach kite_sock_ops")?;
+
+    info!(
+        cgroup = cgroup_path,
+        pid = std::process::id(),
+        port = actual_port,
+        "M1 eBPF active (connect4 + connect6 + sock_ops); press Ctrl+C or send SIGTERM to detach cleanly"
+    );
+
+    let ebpf = Arc::new(Mutex::new(ebpf));
+    let mut handles = Vec::new();
+    for listener in std::iter::once(v4_listener).chain(v6_listener) {
+        let ebpf = Arc::clone(&ebpf);
+        handles.push(tokio::spawn(async move {
+            loop {
+                match listener.accept().await {
+                    Ok((mut inbound, peer)) => {
+                        let ebpf = Arc::clone(&ebpf);
+                        tokio::spawn(async move {
+                            let key = build_handover_key(peer, actual_port);
+                            let meta = {
+                                let mut guard = ebpf.lock().await;
+                                let Some(map) = guard.map_mut("ORIG_DST_TCP") else {
+                                    return;
+                                };
+                                let Ok(mut orig): Result<
+                                    BpfHashMap<_, PodHandoverKey, PodMeta>,
+                                    _,
+                                > = BpfHashMap::try_from(map) else {
+                                    return;
+                                };
+                                let found = orig.get(&key, 0).ok().map(|v| v.0);
+                                if found.is_some() {
+                                    let _ = orig.remove(&key);
+                                }
+                                found
+                            };
+
+                            let Some(meta) = meta else {
+                                warn!(%peer, "ORIG_DST_TCP miss (possible timing race or non-redirected loopback)");
+                                return;
+                            };
+                            let target = meta_to_socket_addr(&meta);
+                            info!(
+                                %peer,
+                                %target,
+                                uid = meta.uid,
+                                cookie = meta.sock_cookie,
+                                "TCP handover OK"
+                            );
+                            match TcpStream::connect(target).await {
+                                Ok(mut outbound) => {
+                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                }
+                                Err(e) => {
+                                    debug!(%target, error = %e, "direct relay connect failed");
+                                }
+                            }
+                        });
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "accept error");
+                    }
+                }
+            }
+        }));
+    }
+
+    // Wait for Ctrl+C or SIGTERM; dropping link guards detaches hooks cleanly.
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => info!("received SIGINT"),
+            _ = sigterm.recv() => info!("received SIGTERM"),
+        }
+    }
+
+    // Disable master switch first so in-flight connects pass through cleanly.
+    {
+        let mut guard = ebpf.lock().await;
+        if let Some(map) = guard.map_mut("PARAMS")
+            && let Ok(mut arr) = Array::<_, PodParams>::try_from(map)
+        {
+            let _ = arr.set(
+                0,
+                &PodParams(KiteParams {
+                    enabled: 0,
+                    ..params.0
+                }),
+                0,
+            );
+        }
+    }
+
+    for h in handles {
+        h.abort();
+    }
+    drop(so_link);
+    drop(c6_link);
+    drop(c4_link);
+    info!("detached all M1 eBPF hooks cleanly");
+    Ok(())
+}
