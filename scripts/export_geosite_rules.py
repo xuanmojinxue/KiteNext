@@ -78,7 +78,20 @@ def main() -> int:
     args = ap.parse_args()
 
     cats = parse_geosite(args.geosite.read_bytes())
-    direct = sorted(cats.get("CN", set()))
+    direct_set: set[str] = set()
+    for name in (
+        "CN",
+        "MERGED-CN",
+        "MERGED-CN-MIRROR",
+        "MERGED-CHINAMEDIA",
+        "MERGED-DOUYIN",
+        "MERGED-XIAOHONGSHU",
+        "MERGED-BILIBILI",
+        "SURFING-DIRECT",
+        "MERGED-LAN",
+    ):
+        direct_set.update(cats.get(name, set()))
+    direct = sorted(direct_set)
     proxy_set: set[str] = set()
     for name in ("GEOLOCATION-!CN", "OPENAI", "GOOGLE", "TELEGRAM", "GITHUB"):
         proxy_set.update(cats.get(name, set()))
