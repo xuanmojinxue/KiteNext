@@ -9,6 +9,7 @@ use crate::pkg_map::PackageMap;
 use crate::policy::PolicySnapshot;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
+use kite_proto::group::NodeGroup;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -24,6 +25,7 @@ use tracing::{debug, info, warn};
 pub enum CtlRequest {
     Status,
     SetForeground { uid: u32 },
+    SelectNode { name: Option<String> },
     Reload { toml: String },
 }
 
@@ -40,6 +42,10 @@ pub struct CtlResponse {
     pub packages: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_node: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nodes: Option<Vec<String>>,
 }
 
 impl CtlResponse {
@@ -51,6 +57,8 @@ impl CtlResponse {
             epoch: None,
             packages: None,
             tcp_port: None,
+            active_node: None,
+            nodes: None,
         }
     }
 }
@@ -67,12 +75,15 @@ pub struct CtlState {
     pub epoch: AtomicU32,
     pub tcp_port: u16,
     pub allowed_uids: HashSet<u32>,
+    pub node_group: Option<Arc<NodeGroup>>,
 }
 
 fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
     match req {
         CtlRequest::Status => {
             let snap = state.policy.load();
+            let active_node = state.node_group.as_ref().and_then(|g| g.selected_name());
+            let nodes = state.node_group.as_ref().map(|g| g.node_names());
             CtlResponse {
                 ok: true,
                 error: None,
@@ -80,6 +91,8 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 epoch: Some(snap.epoch),
                 packages: Some(state.pkgs.len()),
                 tcp_port: Some(state.tcp_port),
+                active_node,
+                nodes,
             }
         }
         CtlRequest::SetForeground { uid } => {
@@ -91,6 +104,27 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 epoch: Some(state.policy.load().epoch),
                 packages: None,
                 tcp_port: None,
+                active_node: None,
+                nodes: None,
+            }
+        }
+        CtlRequest::SelectNode { name } => {
+            let Some(ref group) = state.node_group else {
+                return CtlResponse::err("no node group configured");
+            };
+            if !group.set_pinned(name.clone()) {
+                return CtlResponse::err("node not found");
+            }
+            info!(selected = ?name, "updated active node via UDS");
+            CtlResponse {
+                ok: true,
+                error: None,
+                pid: Some(std::process::id()),
+                epoch: Some(state.policy.load().epoch),
+                packages: Some(state.pkgs.len()),
+                tcp_port: Some(state.tcp_port),
+                active_node: group.selected_name(),
+                nodes: Some(group.node_names()),
             }
         }
         CtlRequest::Reload { toml } => match KiteConfig::parse(&toml) {
@@ -106,6 +140,8 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                     epoch: Some(next_epoch),
                     packages: Some(state.pkgs.len()),
                     tcp_port: Some(state.tcp_port),
+                    active_node: state.node_group.as_ref().and_then(|g| g.selected_name()),
+                    nodes: state.node_group.as_ref().map(|g| g.node_names()),
                 }
             }
             Err(e) => CtlResponse::err(format!("{e:#}")),
@@ -220,6 +256,7 @@ mod tests {
             epoch: AtomicU32::new(1),
             tcp_port: 12346,
             allowed_uids: HashSet::new(),
+            node_group: None,
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
@@ -242,6 +279,53 @@ mod tests {
         assert!(reload.ok);
         assert_eq!(reload.epoch, Some(2));
         assert_eq!(state.policy.load().epoch, 2);
+
+        let no_group = send_command(&sock, r#"{"cmd":"select_node","name":"hk-1"}"#)
+            .await
+            .unwrap();
+        assert!(!no_group.ok);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn uds_select_node_pins_and_reports_active_node() {
+        let dir = std::env::temp_dir().join(format!("kitenext-uds-node-{}", std::process::id()));
+        let sock = dir.join("ctl.sock");
+        let n1: Arc<dyn kite_proto::Outbound> = Arc::new(kite_proto::DirectOutbound::default());
+        let default_name = n1.name().to_string();
+        let group = Arc::new(NodeGroup::new("auto", vec![n1]));
+        let state = Arc::new(CtlState {
+            policy: Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(
+                1,
+                &PolicyConfig::default(),
+            ))),
+            pkgs: Arc::new(PackageMap::default()),
+            epoch: AtomicU32::new(1),
+            tcp_port: 12346,
+            allowed_uids: HashSet::new(),
+            node_group: Some(Arc::clone(&group)),
+        });
+        let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
+
+        let status = send_command(&sock, r#"{"cmd":"status"}"#).await.unwrap();
+        assert_eq!(status.active_node.as_deref(), Some(default_name.as_str()));
+        assert_eq!(status.nodes, Some(vec![default_name.clone()]));
+
+        let bad = send_command(&sock, r#"{"cmd":"select_node","name":"missing"}"#)
+            .await
+            .unwrap();
+        assert!(!bad.ok);
+
+        let ok = send_command(
+            &sock,
+            &format!(r#"{{"cmd":"select_node","name":"{default_name}"}}"#),
+        )
+        .await
+        .unwrap();
+        assert!(ok.ok);
+        assert_eq!(ok.active_node.as_deref(), Some(default_name.as_str()));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

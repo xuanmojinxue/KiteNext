@@ -492,6 +492,7 @@ pub async fn run_m1_test(
         epoch: std::sync::atomic::AtomicU32::new(1),
         tcp_port: actual_port,
         allowed_uids: control_cfg.allowed_uids.iter().copied().collect(),
+        node_group: node_group.clone(),
     });
     match spawn_uds_server(uds_path, ctl_state).await {
         Ok(h) => handles.push(h),

@@ -14,6 +14,7 @@ pub struct NodeGroup {
     name: String,
     nodes: Vec<Arc<dyn Outbound>>,
     health: RwLock<HashMap<String, NodeHealth>>,
+    pinned: RwLock<Option<String>>,
 }
 
 impl NodeGroup {
@@ -22,6 +23,7 @@ impl NodeGroup {
             name: name.into(),
             nodes,
             health: RwLock::new(HashMap::new()),
+            pinned: RwLock::new(None),
         }
     }
 
@@ -37,6 +39,29 @@ impl NodeGroup {
         self.nodes.len()
     }
 
+    pub fn node_names(&self) -> Vec<String> {
+        self.nodes.iter().map(|n| n.name().to_string()).collect()
+    }
+
+    /// Pin traffic to a specific node name, or pass `None` to return to auto-best RTT.
+    /// Returns `false` if `Some(name)` does not match any node in this group.
+    pub fn set_pinned(&self, name: Option<String>) -> bool {
+        if let Some(ref target) = name {
+            if !self.nodes.iter().any(|n| n.name() == target.as_str()) {
+                return false;
+            }
+        }
+        if let Ok(mut slot) = self.pinned.write() {
+            *slot = name;
+            return true;
+        }
+        false
+    }
+
+    pub fn selected_name(&self) -> Option<String> {
+        self.select_best().map(|n| n.name().to_string())
+    }
+
     /// Update latency probe result (`None` marks the node unhealthy).
     pub fn record_probe(&self, node_name: &str, rtt: Option<Duration>) {
         if let Ok(mut map) = self.health.write() {
@@ -44,11 +69,18 @@ impl NodeGroup {
         }
     }
 
-    /// Pick the lowest-RTT healthy node, falling back to the first node if no
-    /// probe data exists yet.
+    /// Pick the pinned node (if set), otherwise the lowest-RTT healthy node,
+    /// falling back to the first node if no probe data exists yet.
     pub fn select_best(&self) -> Option<Arc<dyn Outbound>> {
         if self.nodes.is_empty() {
             return None;
+        }
+        if let Ok(slot) = self.pinned.read() {
+            if let Some(ref target) = *slot {
+                if let Some(found) = self.nodes.iter().find(|n| n.name() == target.as_str()) {
+                    return Some(Arc::clone(found));
+                }
+            }
         }
         let Ok(map) = self.health.read() else {
             return self.nodes.first().cloned();
@@ -152,6 +184,14 @@ mod tests {
 
         group.record_probe("fast", None);
         assert_eq!(group.select_best().unwrap().name(), "slow");
+
+        // Manual pin overrides RTT selection until cleared.
+        assert!(!group.set_pinned(Some("missing".into())));
+        assert!(group.set_pinned(Some("fast".into())));
+        assert_eq!(group.selected_name().as_deref(), Some("fast"));
+        assert!(group.set_pinned(None));
+        assert_eq!(group.selected_name().as_deref(), Some("slow"));
+        assert_eq!(group.node_names(), vec!["slow", "fast"]);
 
         group.drain_all().await;
         assert_eq!(r1.load(Ordering::Relaxed), 1);
