@@ -716,7 +716,12 @@ pub async fn run_m1_test(
                             let (pkg, decision) =
                                 snap.decide_with_packages(&pkgs, meta.uid, target.ip());
                             let mut sniffed: Option<String> = None;
-                            if decision == RouteDecision::SafeSlowPath {
+                            if matches!(
+                                decision,
+                                RouteDecision::SafeSlowPath
+                                    | RouteDecision::Proxy
+                                    | RouteDecision::PinnedNode(_)
+                            ) {
                                 let mut peek_buf = [0u8; 1024];
                                 if let Ok(Ok(n)) = tokio::time::timeout(
                                     std::time::Duration::from_millis(25),
@@ -774,14 +779,14 @@ pub async fn run_m1_test(
                                 Some(host) => TargetAddr::Domain(host, target.port()),
                                 None => TargetAddr::Socket(target),
                             };
-                            let selected = if let RouteDecision::PinnedNode(ref pin_name) = decision {
+                            let selected = if !use_proxy {
+                                None
+                            } else if let RouteDecision::PinnedNode(ref pin_name) = decision {
                                 node_group
                                     .as_ref()
                                     .and_then(|g| g.find_by_name(pin_name).or_else(|| g.select_best()))
-                            } else if use_proxy {
-                                node_group.as_ref().and_then(|g| g.select_best())
                             } else {
-                                None
+                                node_group.as_ref().and_then(|g| g.select_best())
                             };
                             let node_label = selected
                                 .as_ref()

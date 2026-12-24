@@ -48,7 +48,10 @@ impl PackageMap {
     }
 
     pub fn get(&self, uid: u32) -> Option<&str> {
-        self.by_uid.get(&uid).map(String::as_str)
+        self.by_uid
+            .get(&uid)
+            .or_else(|| self.by_uid.get(&(uid % 100_000)))
+            .map(String::as_str)
     }
 
     pub fn len(&self) -> usize {
@@ -81,6 +84,8 @@ com.example.shared 10150 0 /data/user/0/com.example.shared default
         assert_eq!(map.len(), 2);
         assert_eq!(map.get(10218), Some("com.nb4a.throne"));
         assert_eq!(map.get(10150), Some("com.tencent.mm"));
+        // Android dual-app / work-profile UID (user 999 -> 99900000 + app_id).
+        assert_eq!(map.get(99910150), Some("com.tencent.mm"));
         assert_eq!(map.get(99999), None);
     }
 }

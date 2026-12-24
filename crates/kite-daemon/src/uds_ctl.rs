@@ -279,7 +279,12 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
         CtlRequest::Reload { toml } => match KiteConfig::parse(&toml) {
             Ok(cfg) => {
                 let next_epoch = state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
-                let next_snap = Arc::new(PolicySnapshot::build(next_epoch, &cfg.policy));
+                let mut merged_policy = cfg.policy.clone();
+                // Preserve runtime UDS-configured per-app pins across hot reloads.
+                for (pkg, node) in state.policy.load().app_pins_snapshot() {
+                    merged_policy.app_pins.entry(pkg).or_insert(node);
+                }
+                let next_snap = Arc::new(PolicySnapshot::build(next_epoch, &merged_policy));
                 state.policy.store(next_snap);
 
                 let mut direct_domains = cfg.policy.direct_domains.clone();
