@@ -111,7 +111,40 @@ pub async fn fetch_https_body(url: &str) -> Result<String> {
         status_line.contains(" 200 "),
         "subscription HTTP failed: {status_line}"
     );
-    Ok(body.to_string())
+    let is_chunked = head
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("transfer-encoding:") && l.to_ascii_lowercase().contains("chunked"));
+    if is_chunked {
+        Ok(decode_chunked(body))
+    } else {
+        Ok(body.to_string())
+    }
+}
+
+fn decode_chunked(body: &str) -> String {
+    let mut out = Vec::with_capacity(body.len());
+    let mut rest = body.as_bytes();
+    loop {
+        let Some(pos) = rest.windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_line = std::str::from_utf8(&rest[..pos])
+            .unwrap_or("")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let Ok(len) = usize::from_str_radix(size_line, 16) else {
+            break;
+        };
+        rest = &rest[pos + 2..];
+        if len == 0 || rest.len() < len {
+            break;
+        }
+        out.extend_from_slice(&rest[..len]);
+        rest = rest.get(len + 2..).unwrap_or(&[]);
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Pull a subscription, preserve existing `[listen]`/`[policy]`/`[control]`,
@@ -148,6 +181,12 @@ pub async fn sync_subscription_to_file(url: &str, out_path: &Path) -> Result<usi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_http_chunked_body() {
+        let chunked = "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n";
+        assert_eq!(decode_chunked(chunked), "hello world");
+    }
 
     #[test]
     fn zero_interval_parks_without_deadline() {
