@@ -12,7 +12,7 @@ use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
 use crate::rules::{DomainMatch, DomainRules};
 use crate::sniffer::sniff_domain;
-use crate::uds_ctl::{CtlState, spawn_uds_server};
+use crate::uds_ctl::{CtlState, MODE_DIRECT, MODE_GLOBAL, MODE_RULE, RuntimeStats, spawn_uds_server};
 use kite_dns::AttributionCache;
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
@@ -486,6 +486,8 @@ pub async fn run_m1_test(
         handles.push(sp);
     }
     let uds_path = Path::new(&control_cfg.uds_path);
+    let routing_mode = Arc::new(std::sync::atomic::AtomicU8::new(MODE_RULE));
+    let runtime_stats = Arc::new(RuntimeStats::default());
     let ctl_state = Arc::new(CtlState {
         policy: Arc::clone(&policy),
         pkgs: Arc::clone(&pkgs),
@@ -493,6 +495,8 @@ pub async fn run_m1_test(
         tcp_port: actual_port,
         allowed_uids: control_cfg.allowed_uids.iter().copied().collect(),
         node_group: node_group.clone(),
+        mode: Arc::clone(&routing_mode),
+        stats: Arc::clone(&runtime_stats),
     });
     match spawn_uds_server(uds_path, ctl_state).await {
         Ok(h) => handles.push(h),
@@ -505,6 +509,8 @@ pub async fn run_m1_test(
         let dns_cache = Arc::clone(&dns_cache);
         let node_group = node_group.clone();
         let domain_rules = Arc::clone(&domain_rules);
+        let routing_mode = Arc::clone(&routing_mode);
+        let runtime_stats = Arc::clone(&runtime_stats);
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -515,6 +521,8 @@ pub async fn run_m1_test(
                         let dns_cache = Arc::clone(&dns_cache);
                         let node_group = node_group.clone();
                         let domain_rules = Arc::clone(&domain_rules);
+                        let routing_mode = Arc::clone(&routing_mode);
+                        let runtime_stats = Arc::clone(&runtime_stats);
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
                             let meta = {
@@ -572,11 +580,16 @@ pub async fn run_m1_test(
                                 .as_deref()
                                 .map(|d| domain_rules.match_domain(d))
                                 .unwrap_or(DomainMatch::Unmatched);
-                            let use_proxy = match (decision.clone(), domain_match) {
-                                (RouteDecision::Direct | RouteDecision::BlockBackground, _) => false,
-                                (RouteDecision::Proxy | RouteDecision::PinnedNode(_), _) => true,
-                                (RouteDecision::SafeSlowPath, DomainMatch::Direct) => false,
-                                (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
+                            let cur_mode = routing_mode.load(std::sync::atomic::Ordering::Relaxed);
+                            let use_proxy = match cur_mode {
+                                MODE_DIRECT => false,
+                                MODE_GLOBAL => true,
+                                _ => match (decision.clone(), domain_match) {
+                                    (RouteDecision::Direct | RouteDecision::BlockBackground, _) => false,
+                                    (RouteDecision::Proxy | RouteDecision::PinnedNode(_), _) => true,
+                                    (RouteDecision::SafeSlowPath, DomainMatch::Direct) => false,
+                                    (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
+                                },
                             };
                             info!(
                                 %peer,
@@ -611,7 +624,12 @@ pub async fn run_m1_test(
                             };
                             match result {
                                 Ok(mut outbound) => {
-                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                                    runtime_stats.active_conns.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if let Ok((tx, rx)) = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await {
+                                        runtime_stats.tx_bytes.fetch_add(tx, std::sync::atomic::Ordering::Relaxed);
+                                        runtime_stats.rx_bytes.fetch_add(rx, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    runtime_stats.active_conns.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                                 }
                                 Err(e) => {
                                     warn!(%target, ?decision, error = %format!("{e:#}"), "outbound connect failed");

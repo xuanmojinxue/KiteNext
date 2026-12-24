@@ -15,7 +15,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tracing::{debug, info, warn};
@@ -25,6 +25,7 @@ use tracing::{debug, info, warn};
 pub enum CtlRequest {
     Status,
     SetForeground { uid: u32 },
+    SetMode { mode: String },
     SelectNode { name: Option<String> },
     Reload { toml: String },
 }
@@ -46,6 +47,14 @@ pub struct CtlResponse {
     pub active_node: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub nodes: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_conns: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
 }
 
 impl CtlResponse {
@@ -59,8 +68,40 @@ impl CtlResponse {
             tcp_port: None,
             active_node: None,
             nodes: None,
+            mode: None,
+            active_conns: None,
+            tx_bytes: None,
+            rx_bytes: None,
         }
     }
+}
+
+pub const MODE_RULE: u8 = 0;
+pub const MODE_GLOBAL: u8 = 1;
+pub const MODE_DIRECT: u8 = 2;
+
+pub fn mode_to_str(m: u8) -> &'static str {
+    match m {
+        MODE_GLOBAL => "global",
+        MODE_DIRECT => "direct",
+        _ => "rule",
+    }
+}
+
+pub fn parse_mode(s: &str) -> Option<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "rule" => Some(MODE_RULE),
+        "global" => Some(MODE_GLOBAL),
+        "direct" => Some(MODE_DIRECT),
+        _ => None,
+    }
+}
+
+#[derive(Default)]
+pub struct RuntimeStats {
+    pub active_conns: AtomicU32,
+    pub tx_bytes: AtomicU64,
+    pub rx_bytes: AtomicU64,
 }
 
 pub fn is_peer_authorized(peer_uid: u32, allowed_uids: &HashSet<u32>) -> bool {
@@ -76,37 +117,46 @@ pub struct CtlState {
     pub tcp_port: u16,
     pub allowed_uids: HashSet<u32>,
     pub node_group: Option<Arc<NodeGroup>>,
+    pub mode: Arc<AtomicU8>,
+    pub stats: Arc<RuntimeStats>,
+}
+
+fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
+    let active_node = state.node_group.as_ref().and_then(|g| g.selected_name());
+    let nodes = state.node_group.as_ref().map(|g| g.node_names());
+    CtlResponse {
+        ok: true,
+        error: None,
+        pid: Some(std::process::id()),
+        epoch: Some(epoch),
+        packages: Some(state.pkgs.len()),
+        tcp_port: Some(state.tcp_port),
+        active_node,
+        nodes,
+        mode: Some(mode_to_str(state.mode.load(Ordering::Relaxed)).to_string()),
+        active_conns: Some(state.stats.active_conns.load(Ordering::Relaxed)),
+        tx_bytes: Some(state.stats.tx_bytes.load(Ordering::Relaxed)),
+        rx_bytes: Some(state.stats.rx_bytes.load(Ordering::Relaxed)),
+    }
 }
 
 fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
     match req {
         CtlRequest::Status => {
             let snap = state.policy.load();
-            let active_node = state.node_group.as_ref().and_then(|g| g.selected_name());
-            let nodes = state.node_group.as_ref().map(|g| g.node_names());
-            CtlResponse {
-                ok: true,
-                error: None,
-                pid: Some(std::process::id()),
-                epoch: Some(snap.epoch),
-                packages: Some(state.pkgs.len()),
-                tcp_port: Some(state.tcp_port),
-                active_node,
-                nodes,
-            }
+            status_resp(state, snap.epoch)
         }
         CtlRequest::SetForeground { uid } => {
             state.policy.load().set_foreground_uid(uid);
-            CtlResponse {
-                ok: true,
-                error: None,
-                pid: None,
-                epoch: Some(state.policy.load().epoch),
-                packages: None,
-                tcp_port: None,
-                active_node: None,
-                nodes: None,
-            }
+            status_resp(state, state.policy.load().epoch)
+        }
+        CtlRequest::SetMode { mode } => {
+            let Some(m) = parse_mode(&mode) else {
+                return CtlResponse::err("invalid mode (expected rule|global|direct)");
+            };
+            state.mode.store(m, Ordering::Relaxed);
+            info!(mode = mode_to_str(m), "updated routing mode via UDS");
+            status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::SelectNode { name } => {
             let Some(ref group) = state.node_group else {
@@ -116,16 +166,7 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 return CtlResponse::err("node not found");
             }
             info!(selected = ?name, "updated active node via UDS");
-            CtlResponse {
-                ok: true,
-                error: None,
-                pid: Some(std::process::id()),
-                epoch: Some(state.policy.load().epoch),
-                packages: Some(state.pkgs.len()),
-                tcp_port: Some(state.tcp_port),
-                active_node: group.selected_name(),
-                nodes: Some(group.node_names()),
-            }
+            status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::Reload { toml } => match KiteConfig::parse(&toml) {
             Ok(cfg) => {
@@ -133,16 +174,7 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 let next_snap = Arc::new(PolicySnapshot::build(next_epoch, &cfg.policy));
                 state.policy.store(next_snap);
                 info!(epoch = next_epoch, "reloaded PolicySnapshot via UDS");
-                CtlResponse {
-                    ok: true,
-                    error: None,
-                    pid: Some(std::process::id()),
-                    epoch: Some(next_epoch),
-                    packages: Some(state.pkgs.len()),
-                    tcp_port: Some(state.tcp_port),
-                    active_node: state.node_group.as_ref().and_then(|g| g.selected_name()),
-                    nodes: state.node_group.as_ref().map(|g| g.node_names()),
-                }
+                status_resp(state, next_epoch)
             }
             Err(e) => CtlResponse::err(format!("{e:#}")),
         },
@@ -257,6 +289,8 @@ mod tests {
             tcp_port: 12346,
             allowed_uids: HashSet::new(),
             node_group: None,
+            mode: Arc::new(AtomicU8::new(MODE_RULE)),
+            stats: Arc::new(RuntimeStats::default()),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
@@ -306,6 +340,8 @@ mod tests {
             tcp_port: 12346,
             allowed_uids: HashSet::new(),
             node_group: Some(Arc::clone(&group)),
+            mode: Arc::new(AtomicU8::new(MODE_RULE)),
+            stats: Arc::new(RuntimeStats::default()),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
