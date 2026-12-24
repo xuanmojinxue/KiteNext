@@ -635,6 +635,20 @@ pub async fn run_m1_test(
     let uds_path = Path::new(&control_cfg.uds_path);
     let routing_mode = Arc::new(std::sync::atomic::AtomicU8::new(MODE_RULE));
     let runtime_stats = Arc::new(RuntimeStats::default());
+    let lan_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hotspot_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let share_handles = crate::lan_proxy::spawn_share_listeners(crate::lan_proxy::ShareContext {
+        rules: Arc::clone(&domain_rules),
+        node_group: node_group.clone(),
+        routing_mode: Arc::clone(&routing_mode),
+        stats: Arc::clone(&runtime_stats),
+        lan_enabled: Arc::clone(&lan_enabled),
+        hotspot_enabled: Arc::clone(&hotspot_enabled),
+    })
+    .await;
+    handles.extend(share_handles);
+
     let ctl_state = Arc::new(CtlState {
         policy: Arc::clone(&policy),
         rules: Arc::clone(&domain_rules),
@@ -645,6 +659,8 @@ pub async fn run_m1_test(
         node_group: node_group.clone(),
         mode: Arc::clone(&routing_mode),
         stats: Arc::clone(&runtime_stats),
+        lan_enabled: Arc::clone(&lan_enabled),
+        hotspot_enabled: Arc::clone(&hotspot_enabled),
     });
     match spawn_uds_server(uds_path, Arc::clone(&ctl_state)).await {
         Ok(h) => handles.push(h),
@@ -758,7 +774,11 @@ pub async fn run_m1_test(
                                 Some(host) => TargetAddr::Domain(host, target.port()),
                                 None => TargetAddr::Socket(target),
                             };
-                            let selected = if use_proxy {
+                            let selected = if let RouteDecision::PinnedNode(ref pin_name) = decision {
+                                node_group
+                                    .as_ref()
+                                    .and_then(|g| g.find_by_name(pin_name).or_else(|| g.select_best()))
+                            } else if use_proxy {
                                 node_group.as_ref().and_then(|g| g.select_best())
                             } else {
                                 None

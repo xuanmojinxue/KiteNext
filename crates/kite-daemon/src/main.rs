@@ -1,5 +1,6 @@
 mod config;
 mod ebpf_loader;
+mod lan_proxy;
 mod net_watch;
 mod pkg_map;
 mod policy;

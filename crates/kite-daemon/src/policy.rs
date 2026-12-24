@@ -107,6 +107,36 @@ impl PolicySnapshot {
         self.foreground_uid.store(uid, Ordering::Release);
     }
 
+    pub fn app_pins_snapshot(&self) -> std::collections::BTreeMap<String, String> {
+        self.app_pins
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    /// Return a new PolicySnapshot (epoch + 1) with one package pin added/updated or cleared.
+    pub fn with_app_pin(&self, next_epoch: u32, pkg: String, node: Option<String>) -> Self {
+        let mut pins = self.app_pins.clone();
+        match node.filter(|s| !s.is_empty()) {
+            Some(n) => {
+                pins.insert(pkg, n);
+            }
+            None => {
+                pins.remove(&pkg);
+            }
+        }
+        Self {
+            epoch: next_epoch,
+            skip_uids: self.skip_uids.clone(),
+            direct_packages: self.direct_packages.clone(),
+            proxy_packages: self.proxy_packages.clone(),
+            background_block_packages: self.background_block_packages.clone(),
+            app_pins: pins,
+            direct_cidrs: self.direct_cidrs.clone(),
+            foreground_uid: AtomicU32::new(self.foreground_uid.load(Ordering::Acquire)),
+        }
+    }
+
     /// Evaluate a single flow with strict correctness precedence.
     pub fn decide(&self, uid: u32, pkg: Option<&str>, dst: IpAddr) -> RouteDecision {
         if let Some(pkg) = pkg {

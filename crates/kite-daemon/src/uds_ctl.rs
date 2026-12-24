@@ -13,10 +13,10 @@ use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use kite_proto::group::NodeGroup;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -32,6 +32,9 @@ pub enum CtlRequest {
     SetForeground { uid: u32 },
     SetMode { mode: String },
     SelectNode { name: Option<String> },
+    SetAppPin { pkg: String, node: Option<String> },
+    SetLanProxy { enabled: bool },
+    SetHotspot { enabled: bool },
     Reload { toml: String },
 }
 
@@ -73,6 +76,12 @@ pub struct CtlResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub lan_proxy: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hotspot: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_pins: Option<BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub connections: Option<Vec<ConnRecord>>,
 }
 
@@ -92,6 +101,9 @@ impl CtlResponse {
             tx_bytes: None,
             rx_bytes: None,
             started_at: None,
+            lan_proxy: None,
+            hotspot: None,
+            app_pins: None,
             connections: None,
         }
     }
@@ -175,11 +187,14 @@ pub struct CtlState {
     pub node_group: Option<Arc<NodeGroup>>,
     pub mode: Arc<AtomicU8>,
     pub stats: Arc<RuntimeStats>,
+    pub lan_enabled: Arc<AtomicBool>,
+    pub hotspot_enabled: Arc<AtomicBool>,
 }
 
 fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
     let active_node = state.node_group.as_ref().and_then(|g| g.selected_name());
     let nodes = state.node_group.as_ref().map(|g| g.node_names());
+    let app_pins = state.policy.load().app_pins_snapshot();
     CtlResponse {
         ok: true,
         error: None,
@@ -194,6 +209,9 @@ fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
         tx_bytes: Some(state.stats.tx_bytes.load(Ordering::Relaxed)),
         rx_bytes: Some(state.stats.rx_bytes.load(Ordering::Relaxed)),
         started_at: Some(state.stats.started_at),
+        lan_proxy: Some(state.lan_enabled.load(Ordering::Relaxed)),
+        hotspot: Some(state.hotspot_enabled.load(Ordering::Relaxed)),
+        app_pins: if app_pins.is_empty() { None } else { Some(app_pins) },
         connections: None,
     }
 }
@@ -229,6 +247,33 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 return CtlResponse::err("node not found");
             }
             info!(selected = ?name, "updated active node via UDS");
+            status_resp(state, state.policy.load().epoch)
+        }
+        CtlRequest::SetAppPin { pkg, node } => {
+            if let Some(ref target) = node
+                && !target.is_empty()
+                && state
+                    .node_group
+                    .as_ref()
+                    .and_then(|g| g.find_by_name(target))
+                    .is_none()
+            {
+                return CtlResponse::err("pinned node not found");
+            }
+            let next_epoch = state.epoch.fetch_add(1, Ordering::AcqRel) + 1;
+            let next_snap = Arc::new(state.policy.load().with_app_pin(next_epoch, pkg.clone(), node.clone()));
+            state.policy.store(next_snap);
+            info!(%pkg, node = ?node, epoch = next_epoch, "updated per-app node pin via UDS");
+            status_resp(state, next_epoch)
+        }
+        CtlRequest::SetLanProxy { enabled } => {
+            state.lan_enabled.store(enabled, Ordering::Relaxed);
+            info!(enabled, "toggled LAN mixed HTTP/SOCKS5 proxy via UDS");
+            status_resp(state, state.policy.load().epoch)
+        }
+        CtlRequest::SetHotspot { enabled } => {
+            state.hotspot_enabled.store(enabled, Ordering::Relaxed);
+            info!(enabled, "toggled Hotspot transparent REDIRECT listener via UDS");
             status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::Reload { toml } => match KiteConfig::parse(&toml) {
@@ -408,6 +453,8 @@ mod tests {
             node_group: None,
             mode: Arc::new(AtomicU8::new(MODE_RULE)),
             stats: Arc::new(RuntimeStats::default()),
+            lan_enabled: Arc::new(AtomicBool::new(false)),
+            hotspot_enabled: Arc::new(AtomicBool::new(false)),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
@@ -466,6 +513,8 @@ mod tests {
             node_group: Some(Arc::clone(&group)),
             mode: Arc::new(AtomicU8::new(MODE_RULE)),
             stats: Arc::new(RuntimeStats::default()),
+            lan_enabled: Arc::new(AtomicBool::new(false)),
+            hotspot_enabled: Arc::new(AtomicBool::new(false)),
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 

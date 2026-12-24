@@ -43,6 +43,13 @@ impl NodeGroup {
         self.nodes.iter().map(|n| n.name().to_string()).collect()
     }
 
+    pub fn find_by_name(&self, name: &str) -> Option<Arc<dyn Outbound>> {
+        self.nodes
+            .iter()
+            .find(|n| n.name() == name)
+            .cloned()
+    }
+
     /// Pin traffic to a specific node name, or pass `None` to return to auto-best RTT.
     /// Returns `false` if `Some(name)` does not match any node in this group.
     pub fn set_pinned(&self, name: Option<String>) -> bool {
