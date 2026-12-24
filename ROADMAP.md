@@ -22,9 +22,8 @@
 ### M3 · 事件驱动、嗅探与纯 Rust 协议栈 ✅
 - [x] `net_watch.rs`：`AF_NETLINK` 零轮询出口监听（忽略 IPv6 隐私地址后缀轮换）
 - [x] `sniffer.rs`：零分配 TLS ClientHello SNI + HTTP/1.x `Host` 无损 `peek` 嗅探
-- [x] `trojan.rs` / `vless.rs`：纯 Rust Trojan TLS / VLESS TLS 出站
-- [x] `hysteria2.rs`：纯 Rust Hysteria2（`quinn` + `h3` + `Salamander` + `rustls/ring`）
-- [x] Android `5.4.233-qgki` 真机端到端验收：`google_204 http=204`、出口 IP `23.254.220.205`
+- [x] `hysteria2.rs` / `reality.rs` / `reality_tls.rs` / `x25519.rs`：纯 Rust Hysteria2（`quinn` + `h3` + `Salamander`）与 VLESS Reality + `xtls-rprx-vision`（已移除 Trojan / 普通 VLESS TLS）
+- [x] Android `5.4.233-qgki` 真机端到端验收：`google_204 http=204`、实测出口切换正常
 
 ### M4 · 多节点组、域名分流与并发测速 ✅
 - [x] `hysteria2.rs`：UDP 数据报编解码（`send_udp`/`recv_udp`）与 `reset_session()`
@@ -43,5 +42,5 @@
 - [x] **M5.3 守护进程自动选路**：启动时及真实 `NetworkEpoch` 变化后自动触发 `NodeGroup::probe_all`，切换最快健康节点
 - [x] **M5.4 UDP `TPROXY` 全链路转发**：双向 `udp_relay.rs`（上行 `Hy2::send_udp` + 下行 `recv_udp` 与 `IP_TRANSPARENT` 源地址还原）已实现并单测通过（待 6.6 真机 QUIC/DNS 验收）
 - [x] **M5.5 外部国内规则集**：支持 `direct_domains_file` / `proxy_domains_file` 后缀规则文件加载（支持 `#` 注释，`proxy` 优先）
-- [x] **M5.6 `GhostPlane` 接入**：已新增独立 `KiteNextClient.java`（Android `LocalSocket` UDS + `SO_PEERCRED`，SDK 34 `javac -Xlint:all` 0 警告通过），与旧 `KiteCoreClient` 无损并存；待 UI 开关绑定与打包发布
+- [x] **M5.6 配套 Android 客户端（`KiteNextApp` v0.9.3）**：独立现代 3-Tab 客户端（`@kitenext_ctl` 抽象 UDS、Java `SubFetcher`、`RuleUpdater` 自动规则更新、局域网/热点共享、后台常驻与 Magisk 开机自启、应用专属节点锁定）
 - [ ] **M5.7 主力机高通 6.6 真机压测**：`fisa_udp_trigger.py` GSO 压测、长时间通话、Wi-Fi/5G 切换、息屏待机唤醒、`kill -9` `BPF_LINK` 自动摘除验收

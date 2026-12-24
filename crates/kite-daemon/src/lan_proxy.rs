@@ -205,7 +205,7 @@ async fn dial_and_relay(
     Ok(())
 }
 
-async fn handle_mixed_client(mut stream: TcpStream, peer: SocketAddr, ctx: ShareContext) -> Result<()> {
+async fn handle_mixed_client(stream: TcpStream, peer: SocketAddr, ctx: ShareContext) -> Result<()> {
     let mut peek = [0u8; 1];
     stream.peek(&mut peek).await?;
     let tag = format!("lan:{}", peer.ip());

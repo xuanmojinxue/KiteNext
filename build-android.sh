@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# build-android.sh - 交叉编译 kite-next 到 Android (aarch64, musl 静态)
+# build-android.sh - Cross-compile kite-next for Android (aarch64-unknown-linux-musl)
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-KITE_CORE_TOOL="/home/xuanmojinxue/KiteCore/toolchain"
+TOOLCHAIN="${KITE_TOOLCHAIN:-}"
 
 if [ -z "${IN_KITENEXT_NIX_SHELL:-}" ] && ! command -v zig >/dev/null 2>&1; then
     export IN_KITENEXT_NIX_SHELL=1
     exec nix shell nixpkgs#zig nixpkgs#llvmPackages.bintools --command bash "$0" "$@"
 fi
 
-export PATH="$KITE_CORE_TOOL:$HOME/.cargo/bin:$PATH"
-export CC_aarch64_unknown_linux_musl="$KITE_CORE_TOOL/aarch64-linux-musl-gcc"
-export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$KITE_CORE_TOOL/zig-link"
-export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src"
+export PATH="${TOOLCHAIN:+$TOOLCHAIN:}$HOME/.cargo/bin:$PATH"
+if [ -n "$TOOLCHAIN" ] && [ -x "$TOOLCHAIN/aarch64-linux-musl-gcc" ]; then
+    export CC_aarch64_unknown_linux_musl="$TOOLCHAIN/aarch64-linux-musl-gcc"
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="$TOOLCHAIN/zig-link"
+else
+    export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER="${CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER:-rust-lld}"
+    export RUSTFLAGS="-C link-self-contained=yes -C linker-flavor=ld.lld ${RUSTFLAGS:-}"
+fi
+export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$ROOT=/src ${RUSTFLAGS:-}"
 
 cd "$ROOT"
 cargo build --release -p kite-daemon --target aarch64-unknown-linux-musl "$@"

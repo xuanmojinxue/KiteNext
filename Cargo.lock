@@ -576,6 +576,7 @@ dependencies = [
  "libc",
  "quinn",
  "rand 0.9.5",
+ "ring",
  "rustls",
  "sha2",
  "tokio",
