@@ -4,10 +4,15 @@
 //! Transport-agnostic so either `rustls` (default fast build) or optional
 //! `utls-boring` (release fingerprint build) wraps the carrier stream.
 
-use crate::TargetAddr;
+use crate::{AsyncStream, BoxFuture, Outbound, TargetAddr};
 use anyhow::{Context, Result};
 use sha2::{Digest, Sha224};
+use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
+use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 
 pub const TROJAN_CMD_CONNECT: u8 = 0x01;
 
@@ -70,6 +75,68 @@ pub async fn write_connect_header<S: AsyncWriteExt + Unpin>(
         .await
         .context("write Trojan CONNECT header")?;
     Ok(())
+}
+
+/// Real Trojan-over-TLS outbound using pure-Rust `rustls` (`ring` backend).
+pub struct TrojanTlsOutbound {
+    name: String,
+    server_host: String,
+    server_port: u16,
+    sni: String,
+    password_hash: [u8; 56],
+    tls: TlsConnector,
+}
+
+impl TrojanTlsOutbound {
+    pub fn new(
+        name: impl Into<String>,
+        server_host: impl Into<String>,
+        server_port: u16,
+        sni: impl Into<String>,
+        password: &str,
+    ) -> Result<Self> {
+        let mut roots = RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Self {
+            name: name.into(),
+            server_host: server_host.into(),
+            server_port,
+            sni: sni.into(),
+            password_hash: trojan_password_hash(password),
+            tls: TlsConnector::from(Arc::new(cfg)),
+        })
+    }
+}
+
+impl Outbound for TrojanTlsOutbound {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>> {
+        let host = self.server_host.clone();
+        let port = self.server_port;
+        let sni = self.sni.clone();
+        let hash = self.password_hash;
+        let tls = self.tls.clone();
+        Box::pin(async move {
+            let tcp = TcpStream::connect((host.as_str(), port))
+                .await
+                .with_context(|| format!("connect Trojan server {host}:{port}"))?;
+            let _ = tcp.set_nodelay(true);
+            let server_name = ServerName::try_from(sni.clone())
+                .map_err(|_| anyhow::anyhow!("invalid Trojan SNI: {sni}"))?;
+            let mut tls_stream = tls
+                .connect(server_name, tcp)
+                .await
+                .with_context(|| format!("TLS handshake with {sni}"))?;
+            write_connect_header(&mut tls_stream, &hash, &target).await?;
+            Ok(Box::new(tls_stream) as Box<dyn AsyncStream>)
+        })
+    }
 }
 
 #[cfg(test)]

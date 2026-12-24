@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 kite-ebpf-abi.workspace = true
+kite-dns = { path = "../kite-dns" }
+kite-proto = { path = "../kite-proto" }
 anyhow.workspace = true
 arc-swap.workspace = true
 aya = "0.16"

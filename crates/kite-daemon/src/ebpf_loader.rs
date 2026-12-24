@@ -7,19 +7,23 @@ use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
 use aya::{Ebpf, Pod};
 use crate::config::{ControlConfig, PolicyConfig};
+use crate::net_watch::NetworkBus;
 use crate::pkg_map::PackageMap;
 use crate::policy::{PolicySnapshot, RouteDecision};
+use crate::sniffer::sniff_domain;
 use crate::uds_ctl::{CtlState, spawn_uds_server};
+use kite_dns::AttributionCache;
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
     TcpHandoverKey, uid_policy,
 };
+use kite_proto::{DirectOutbound, Outbound, TargetAddr};
 use std::fs::File;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use tracing::{debug, info, warn};
 
@@ -306,6 +310,18 @@ pub async fn run_m1_test(
     let skip_uids = &policy_cfg.skip_uids;
     let pkgs = Arc::new(PackageMap::load_default());
     let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
+    let dns_cache = Arc::new(Mutex::new(AttributionCache::new(1)));
+    let (net_bus, mut net_rx) = NetworkBus::new();
+    let net_watcher = net_bus.spawn_netlink_watcher();
+    let cache_for_net = Arc::clone(&dns_cache);
+    let net_react = tokio::spawn(async move {
+        while net_rx.changed().await.is_ok() {
+            let ev = net_rx.borrow_and_update().clone();
+            let mut cache = cache_for_net.lock().await;
+            cache.bump_epoch(ev.epoch as u32);
+            info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated dynamic DNS cache");
+        }
+    });
     info!(
         packages = pkgs.len(),
         skip_uids = ?skip_uids,
@@ -398,6 +414,8 @@ pub async fn run_m1_test(
 
     let ebpf = Arc::new(Mutex::new(ebpf));
     let mut handles = Vec::new();
+    handles.push(net_watcher);
+    handles.push(net_react);
     let uds_path = Path::new(&control_cfg.uds_path);
     let ctl_state = Arc::new(CtlState {
         policy: Arc::clone(&policy),
@@ -414,6 +432,7 @@ pub async fn run_m1_test(
         let ebpf = Arc::clone(&ebpf);
         let pkgs = Arc::clone(&pkgs);
         let policy = Arc::clone(&policy);
+        let dns_cache = Arc::clone(&dns_cache);
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
@@ -421,6 +440,7 @@ pub async fn run_m1_test(
                         let ebpf = Arc::clone(&ebpf);
                         let pkgs = Arc::clone(&pkgs);
                         let policy = Arc::clone(&policy);
+                        let dns_cache = Arc::clone(&dns_cache);
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
                             let meta = {
@@ -449,11 +469,37 @@ pub async fn run_m1_test(
                             let snap = policy.load();
                             let (pkg, decision) =
                                 snap.decide_with_packages(&pkgs, meta.uid, target.ip());
+                            // Non-destructively peek the first packet to recover TLS SNI / HTTP Host
+                            // without touching kernel skb buffers or stalling server-first protocols.
+                            let mut sniffed: Option<String> = None;
+                            if decision == RouteDecision::SafeSlowPath {
+                                let mut peek_buf = [0u8; 1024];
+                                if let Ok(Ok(n)) = tokio::time::timeout(
+                                    std::time::Duration::from_millis(25),
+                                    inbound.peek(&mut peek_buf),
+                                )
+                                .await
+                                    && n > 0
+                                {
+                                    sniffed = sniff_domain(&peek_buf[..n]);
+                                }
+                            }
+                            let cached_domain = if sniffed.is_none() {
+                                dns_cache
+                                    .lock()
+                                    .await
+                                    .lookup_domain(target.ip())
+                                    .map(|(d, _)| d.to_string())
+                            } else {
+                                None
+                            };
+                            let domain = sniffed.or(cached_domain);
                             info!(
                                 %peer,
                                 %target,
                                 uid = meta.uid,
                                 pkg = pkg.unwrap_or("<unknown>"),
+                                domain = domain.as_deref().unwrap_or("<none>"),
                                 ?decision,
                                 cookie = meta.sock_cookie,
                                 "TCP handover OK"
@@ -461,7 +507,8 @@ pub async fn run_m1_test(
                             if decision == RouteDecision::BlockBackground {
                                 return;
                             }
-                            match TcpStream::connect(target).await {
+                            let direct = DirectOutbound::default();
+                            match direct.connect_tcp(TargetAddr::Socket(target)).await {
                                 Ok(mut outbound) => {
                                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
                                 }
