@@ -1,0 +1,47 @@
+# KiteNext 项目步骤计划（ROADMAP）
+
+> **第一设计原则**：正确性优先于内核加速，内核加速优先于代码规模。
+
+## 已完成里程碑
+
+### M1 · 极薄 eBPF 数据面与真机可行性 ✅
+- [x] `kite-ebpf-abi`：`no_std` 共享 ABI（`KiteParams`、`SockMeta`、`TcpHandoverKey`、`DirectLpmKey4/6`、`DirectEntry`）
+- [x] `kite-ebpf`：6.4 KB 纯 socket 层 eBPF（`connect4`/`connect6`/`sock_ops` + `bpf_get_socket_cookie` 交接表，零 `skb_pull_data`）
+- [x] `kite-daemon probe`：内核能力、`netd` legacy hook、`TPROXY` 探测与自动降级推荐
+- [x] `kite-daemon detach`：Linux < 5.7 强杀后的 Fail-Safe 恢复
+- [x] Android `5.4.233-qgki` 真机验收：`http=204`/`https=200`、与 `netd` 共存、`SIGTERM` 干净卸载
+
+### M2 · 身份、配置、控制面与防污点 DNS 缓存 ✅
+- [x] `udp_tproxy.rs`：双栈 UDP `TPROXY`（`IP_TRANSPARENT` + `IP_RECVORIGDSTADDR`）真机绑定通过
+- [x] `pkg_map.rs`：Android `/data/system/packages.list` UID → 完整包名表（真机 225 包识别通过）
+- [x] `config.rs` & `policy.rs`：结构化 `TOML` 配置 + 无锁 `ArcSwap<PolicySnapshot>`
+- [x] `uds_ctl.rs`：Unix Domain Socket 控制面（`SO_PEERCRED` UID 鉴权、`status`/`set_foreground`/`reload`）
+- [x] `kite-dns`：防污点 `DirectMap` 晋升缓存（共享 CDN IP 命中代理域名即吊销并打污点）
+- [x] `kite-proto`：纯 Rust `Outbound` 抽象（`DirectOutbound` 支持 `SO_BINDTODEVICE`、`BlockOutbound`）
+
+### M3 · 事件驱动、嗅探与纯 Rust 协议栈 ✅
+- [x] `net_watch.rs`：`AF_NETLINK` 零轮询出口监听（忽略 IPv6 隐私地址后缀轮换）
+- [x] `sniffer.rs`：零分配 TLS ClientHello SNI + HTTP/1.x `Host` 无损 `peek` 嗅探
+- [x] `trojan.rs` / `vless.rs`：纯 Rust Trojan TLS / VLESS TLS 出站
+- [x] `hysteria2.rs`：纯 Rust Hysteria2（`quinn` + `h3` + `Salamander` + `rustls/ring`）
+- [x] Android `5.4.233-qgki` 真机端到端验收：`google_204 http=204`、出口 IP `23.254.220.205`
+
+### M4 · 多节点组、域名分流与并发测速 ✅
+- [x] `hysteria2.rs`：UDP 数据报编解码（`send_udp`/`recv_udp`）与 `reset_session()`
+- [x] `group.rs`：`NodeGroup` 并发 RTT 测速（`probe_all`）、最优节点选择与切网 `drain_all()`
+- [x] `rules.rs`：域名后缀边界匹配（`proxy_domains` 优先于 `direct_domains`）+ `direct_cn_defaults`
+- [x] `sub.rs` / `sub_sync.rs`：纯 Rust `hysteria2://`/`hy2://` 与 base64 订阅解析 + 零轮询 `sleep_until` 调度器
+- [x] `probe-nodes` CLI & `kite.toml.example` & `README.md`
+- [x] Android `5.4.233-qgki` 真机验收：百度直连 / Google 走 Hy2 / Gmail 识别 / 5 节点并发测速排行
+
+---
+
+## 待完成：M5 · 日常主力化收尾
+
+- [ ] **M5.1 自旁路与启动自愈**：Linux 5.7+ 用 `kite_pid` 精确自旁路（去掉 `uid == 0` 临时假设），Linux 5.4 用独立旁路；启动前自动检查/清理残留 hook
+- [ ] **M5.2 订阅自动同步（`kite-next sync-sub`）**：纯 Rust HTTPS 拉取订阅 → 解析 → 原子写回配置并触发 `reload`（接上 `sub_sync` 定时调度）
+- [ ] **M5.3 守护进程自动选路**：启动时及切网后按需触发 `NodeGroup::probe_all`，自动切到最快健康节点（息屏暂停测速）
+- [ ] **M5.4 UDP `TPROXY` 全链路转发**：把 `udp_tproxy` 接收到的数据报接到 `Hysteria2Outbound::send_udp`/`recv_udp`（覆盖 QUIC / DNS / 游戏）
+- [ ] **M5.5 完整国内规则集**：支持加载紧凑二进制 / `geosite`/`geoip` 国内规则（替代当前精简内置后缀表）
+- [ ] **M5.6 `GhostPlane` 接入**：新增可选 `KiteNextClient`（走 UDS），与旧 `KiteCore` 并存切换
+- [ ] **M5.7 主力机高通 6.6 真机压测**：`fisa_udp_trigger.py` GSO 压测、长时间通话、Wi-Fi/5G 切换、息屏待机唤醒、`kill -9` `BPF_LINK` 自动摘除验收
