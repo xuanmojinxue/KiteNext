@@ -324,6 +324,7 @@ pub async fn run_m1_test(
         policy_cfg.direct_cn_defaults,
     ));
     let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();
+    let mut primary_hy2: Option<Arc<Hysteria2Outbound>> = None;
     for (idx, h) in proxy_cfg
         .hysteria2
         .iter()
@@ -333,7 +334,7 @@ pub async fn run_m1_test(
         let name = h.name.clone().unwrap_or_else(|| format!("hy2-{idx}"));
         let sni = h.sni.clone().unwrap_or_else(|| h.server.clone());
         info!(node = %name, server = %h.server, port = h.port, insecure = h.insecure, obfs = h.obfs_password.is_some(), "configured Hysteria2 node");
-        hy2_nodes.push(Arc::new(Hysteria2Outbound::new(
+        let node = Arc::new(Hysteria2Outbound::new(
             name,
             h.server.clone(),
             h.port,
@@ -341,7 +342,11 @@ pub async fn run_m1_test(
             h.password.clone(),
             h.obfs_password.clone(),
             h.insecure,
-        )));
+        ));
+        if primary_hy2.is_none() {
+            primary_hy2 = Some(Arc::clone(&node));
+        }
+        hy2_nodes.push(node);
     }
     let node_group = (!hy2_nodes.is_empty()).then(|| Arc::new(NodeGroup::new("auto", hy2_nodes)));
     let pkgs = Arc::new(PackageMap::load_default());
@@ -484,6 +489,13 @@ pub async fn run_m1_test(
     handles.push(net_react);
     if let Some(sp) = startup_probe {
         handles.push(sp);
+    }
+    if let Some(hy2) = primary_hy2 {
+        let udp_port = actual_port.saturating_add(1);
+        match crate::udp_relay::spawn_udp_tproxy_relay(udp_port, hy2) {
+            Ok(udp_handles) => handles.extend(udp_handles),
+            Err(e) => warn!(udp_port, error = %e, "UDP TPROXY relay disabled"),
+        }
     }
     let uds_path = Path::new(&control_cfg.uds_path);
     let routing_mode = Arc::new(std::sync::atomic::AtomicU8::new(MODE_RULE));
