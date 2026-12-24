@@ -55,14 +55,21 @@ fn is_allowed_lan_peer(ip: IpAddr) -> bool {
     }
 }
 
+/// Block loopback, unspecified, link-local, RFC1918 private, and IPv6 ULA
+/// destinations for LAN/hotspot proxy clients (matches `KITENEXT_AP` firewall).
 fn is_forbidden_direct_ip(ip: IpAddr) -> bool {
     match ip {
-        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_unspecified() || v4.is_private() || v4.is_link_local()
+        }
         IpAddr::V6(v6) => {
             if let Some(v4) = v6.to_ipv4_mapped() {
-                v4.is_loopback() || v4.is_unspecified()
+                v4.is_loopback() || v4.is_unspecified() || v4.is_private() || v4.is_link_local()
             } else {
-                v6.is_loopback() || v6.is_unspecified()
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_unique_local()
+                    || v6.is_unicast_link_local()
             }
         }
     }
@@ -528,6 +535,13 @@ mod tests {
         assert!(!is_allowed_lan_peer("8.8.8.8".parse().unwrap()));
         assert!(is_loopback_target(&TargetAddr::Domain("localhost".into(), 80)));
         assert!(is_loopback_target(&TargetAddr::Socket("127.0.0.1:8080".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("192.168.1.1:80".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("10.0.0.1:80".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("169.254.1.1:80".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("[fd00::1]:80".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("[fe80::1]:80".parse().unwrap())));
+        assert!(is_loopback_target(&TargetAddr::Socket("[::ffff:192.168.1.1]:80".parse().unwrap())));
+        assert!(!is_loopback_target(&TargetAddr::Socket("1.1.1.1:443".parse().unwrap())));
         assert!(!is_loopback_target(&TargetAddr::Domain("example.com".into(), 443)));
     }
 }

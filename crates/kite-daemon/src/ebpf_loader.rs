@@ -180,6 +180,7 @@ fn prog_state_path(uds_path: &Path) -> std::path::PathBuf {
 }
 
 fn save_owned_prog_ids(path: &Path, ids: &[(String, u32)]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("create prog state dir {}", parent.display()))?;
@@ -191,6 +192,8 @@ fn save_owned_prog_ids(path: &Path, ids: &[(String, u32)]) -> Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, body)
         .with_context(|| format!("write prog state temp {}", tmp.display()))?;
+    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("chmod 0600 {}", tmp.display()))?;
     std::fs::rename(&tmp, path)
         .with_context(|| format!("commit prog state {}", path.display()))?;
     Ok(())
@@ -242,6 +245,12 @@ pub fn detach_m1_hooks(cgroup_path: &str, force_name_match: bool) -> Result<()> 
         bail!(
             "refusing to detach without {}; pass --force-name-match only for manual emergency recovery",
             state_path.display()
+        );
+    }
+    if saved_ids.is_none() && force_name_match {
+        warn!(
+            state = %state_path.display(),
+            "EMERGENCY OVERRIDE: --force-name-match active without prog_ids.txt; strictly verifying prog_name + prog_type + attach_type"
         );
     }
     let hooks = [
