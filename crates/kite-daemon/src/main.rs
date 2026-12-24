@@ -1,5 +1,7 @@
+mod config;
 mod ebpf_loader;
 mod pkg_map;
+mod policy;
 mod probe;
 mod udp_tproxy;
 
@@ -34,6 +36,9 @@ enum Command {
         /// cgroup2 root path (auto-detected if omitted).
         #[arg(long)]
         cgroup: Option<String>,
+        /// Optional TOML config file path.
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// Loopback TCP proxy port (0 = ephemeral).
         #[arg(long, default_value_t = 12346)]
         port: u16,
@@ -107,13 +112,21 @@ async fn main() -> Result<()> {
         Command::M1Test {
             bpf,
             cgroup,
+            config,
             port,
             skip_uids,
         } => {
+            let mut cfg = match config {
+                Some(path) => config::KiteConfig::load(&path)?,
+                None => config::KiteConfig::default(),
+            };
+            cfg.policy.skip_uids.extend(skip_uids);
             let cg = cgroup
+                .or(cfg.listen.cgroup.clone())
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
-            ebpf_loader::run_m1_test(&bpf, &cg, port, &skip_uids).await?;
+            let listen_port = if port != 12346 { port } else { cfg.listen.tcp_port };
+            ebpf_loader::run_m1_test(&bpf, &cg, listen_port, &cfg.policy).await?;
         }
         Command::Detach { cgroup } => {
             let cg = cgroup

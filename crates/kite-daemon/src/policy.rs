@@ -1,0 +1,197 @@
+//! Lock-free `PolicySnapshot` driven by `ArcSwap`.
+//!
+//! Enforces Kite v2's core correctness rule:
+//!   BackgroundBlock -> AppPin -> ForceProxy -> ForceDirect -> StaticDirectCidr -> Default(SafeSlowPath)
+//! Uncertain traffic always falls back to the safe slow path, never wrong-direct.
+
+use crate::config::PolicyConfig;
+use crate::pkg_map::PackageMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RouteDecision {
+    BlockBackground,
+    PinnedNode(String),
+    Proxy,
+    Direct,
+    /// Unknown/uncertain destination: never shortcut into `DirectMap`.
+    SafeSlowPath,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Cidr {
+    V4 { net: u32, mask: u32 },
+    V6 { net: u128, mask: u128 },
+}
+
+impl Cidr {
+    fn parse(s: &str) -> Option<Self> {
+        let (ip_s, prefix_s) = s.trim().split_once('/')?;
+        let ip: IpAddr = ip_s.parse().ok()?;
+        let prefix: u32 = prefix_s.parse().ok()?;
+        match ip {
+            IpAddr::V4(v4) if prefix <= 32 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Some(Self::V4 {
+                    net: u32::from(v4) & mask,
+                    mask,
+                })
+            }
+            IpAddr::V6(v6) if prefix <= 128 => {
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                Some(Self::V6 {
+                    net: u128::from(v6) & mask,
+                    mask,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4 { net, mask }, IpAddr::V4(v4)) => (u32::from(v4) & mask) == net,
+            (Self::V6 { net, mask }, IpAddr::V6(v6)) => (u128::from(v6) & mask) == net,
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct PolicySnapshot {
+    pub epoch: u32,
+    skip_uids: HashSet<u32>,
+    direct_packages: HashSet<String>,
+    proxy_packages: HashSet<String>,
+    background_block_packages: HashSet<String>,
+    app_pins: HashMap<String, String>,
+    direct_cidrs: Vec<Cidr>,
+    foreground_uid: AtomicU32,
+}
+
+impl PolicySnapshot {
+    pub fn build(epoch: u32, cfg: &PolicyConfig) -> Self {
+        let direct_cidrs = cfg
+            .direct_cidrs
+            .iter()
+            .filter_map(|s| Cidr::parse(s))
+            .collect();
+        Self {
+            epoch,
+            skip_uids: cfg.skip_uids.iter().copied().collect(),
+            direct_packages: cfg.direct_packages.iter().cloned().collect(),
+            proxy_packages: cfg.proxy_packages.iter().cloned().collect(),
+            background_block_packages: cfg.background_block_packages.iter().cloned().collect(),
+            app_pins: cfg
+                .app_pins
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            direct_cidrs,
+            foreground_uid: AtomicU32::new(u32::MAX),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_foreground_uid(&self, uid: u32) {
+        self.foreground_uid.store(uid, Ordering::Release);
+    }
+
+    /// Evaluate a single flow with strict correctness precedence.
+    pub fn decide(&self, uid: u32, pkg: Option<&str>, dst: IpAddr) -> RouteDecision {
+        if let Some(pkg) = pkg {
+            // Stage 1: background restriction (skip when foreground uid unknown).
+            let fg = self.foreground_uid.load(Ordering::Acquire);
+            if fg != u32::MAX && uid != fg && self.background_block_packages.contains(pkg) {
+                return RouteDecision::BlockBackground;
+            }
+            // Stage 2: exact package pin (never truncated to 15 chars).
+            if let Some(node) = self.app_pins.get(pkg) {
+                return RouteDecision::PinnedNode(node.clone());
+            }
+            // Stage 3: explicit proxy override ALWAYS beats direct CIDRs.
+            if self.proxy_packages.contains(pkg) {
+                return RouteDecision::Proxy;
+            }
+            if self.direct_packages.contains(pkg) {
+                return RouteDecision::Direct;
+            }
+        }
+        if self.skip_uids.contains(&uid) {
+            return RouteDecision::Direct;
+        }
+        // Stage 4: static unambiguous CIDRs.
+        if matches!(dst, IpAddr::V4(Ipv4Addr::LOCALHOST) | IpAddr::V6(Ipv6Addr::LOCALHOST))
+            || self.direct_cidrs.iter().any(|c| c.contains(dst))
+        {
+            return RouteDecision::Direct;
+        }
+        // Stage 5: uncertain traffic stays on the safe slow path.
+        RouteDecision::SafeSlowPath
+    }
+
+    /// Resolve package name and compute decision in one call.
+    pub fn decide_with_packages<'a>(
+        &self,
+        pkgs: &'a PackageMap,
+        uid: u32,
+        dst: IpAddr,
+    ) -> (Option<&'a str>, RouteDecision) {
+        let pkg = pkgs.get(uid);
+        let decision = self.decide(uid, pkg, dst);
+        (pkg, decision)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enforces_strict_policy_precedence_and_no_leak() {
+        let mut cfg = PolicyConfig::default();
+        cfg.direct_cidrs.push("10.0.0.0/8".into());
+        cfg.proxy_packages.push("org.telegram.messenger".into());
+        cfg.direct_packages.push("com.tencent.mm".into());
+        cfg.app_pins.insert("com.example.game".into(), "hk-1".into());
+        cfg.background_block_packages.push("com.example.noisy".into());
+
+        let snap = PolicySnapshot::build(1, &cfg);
+        snap.set_foreground_uid(10100);
+
+        // Proxy package beats static direct CIDR (no leak!).
+        assert_eq!(
+            snap.decide(10200, Some("org.telegram.messenger"), "10.1.2.3".parse().unwrap()),
+            RouteDecision::Proxy
+        );
+        // Pin wins.
+        assert_eq!(
+            snap.decide(10300, Some("com.example.game"), "1.1.1.1".parse().unwrap()),
+            RouteDecision::PinnedNode("hk-1".into())
+        );
+        // Background block applies only when uid != foreground_uid.
+        assert_eq!(
+            snap.decide(10400, Some("com.example.noisy"), "1.1.1.1".parse().unwrap()),
+            RouteDecision::BlockBackground
+        );
+        assert_eq!(
+            snap.decide(10100, Some("com.example.noisy"), "1.1.1.1".parse().unwrap()),
+            RouteDecision::SafeSlowPath
+        );
+        // Unknown traffic defaults to SafeSlowPath, never wrong-direct.
+        assert_eq!(
+            snap.decide(10500, Some("com.example.unknown"), "8.8.8.8".parse().unwrap()),
+            RouteDecision::SafeSlowPath
+        );
+    }
+}

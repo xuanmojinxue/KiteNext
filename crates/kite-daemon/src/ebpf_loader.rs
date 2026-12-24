@@ -2,9 +2,13 @@
 //! attachment guard, and TCP `ORIG_DST_TCP` handover verification relay.
 
 use anyhow::{Context, Result};
+use arc_swap::ArcSwap;
 use aya::maps::{Array, HashMap as BpfHashMap, LpmTrie, lpm_trie::Key as LpmKey};
 use aya::programs::{CgroupAttachMode, CgroupSockAddr, SockOps};
 use aya::{Ebpf, Pod};
+use crate::config::PolicyConfig;
+use crate::pkg_map::PackageMap;
+use crate::policy::{PolicySnapshot, RouteDecision};
 use kite_ebpf_abi::{
     AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
     TcpHandoverKey, uid_policy,
@@ -295,8 +299,16 @@ pub async fn run_m1_test(
     bpf_path: &Path,
     cgroup_path: &str,
     listen_port: u16,
-    skip_uids: &[u32],
+    policy_cfg: &PolicyConfig,
 ) -> Result<()> {
+    let skip_uids = &policy_cfg.skip_uids;
+    let pkgs = Arc::new(PackageMap::load_default());
+    let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
+    info!(
+        packages = pkgs.len(),
+        skip_uids = ?skip_uids,
+        "loaded PackageMap and PolicySnapshot (epoch=1)"
+    );
     let v4_listener = TcpListener::bind(("127.0.0.1", listen_port))
         .await
         .with_context(|| format!("bind 127.0.0.1:{listen_port}"))?;
@@ -386,11 +398,15 @@ pub async fn run_m1_test(
     let mut handles = Vec::new();
     for listener in std::iter::once(v4_listener).chain(v6_listener) {
         let ebpf = Arc::clone(&ebpf);
+        let pkgs = Arc::clone(&pkgs);
+        let policy = Arc::clone(&policy);
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((mut inbound, peer)) => {
                         let ebpf = Arc::clone(&ebpf);
+                        let pkgs = Arc::clone(&pkgs);
+                        let policy = Arc::clone(&policy);
                         tokio::spawn(async move {
                             let key = build_handover_key(peer, actual_port);
                             let meta = {
@@ -416,13 +432,21 @@ pub async fn run_m1_test(
                                 return;
                             };
                             let target = meta_to_socket_addr(&meta);
+                            let snap = policy.load();
+                            let (pkg, decision) =
+                                snap.decide_with_packages(&pkgs, meta.uid, target.ip());
                             info!(
                                 %peer,
                                 %target,
                                 uid = meta.uid,
+                                pkg = pkg.unwrap_or("<unknown>"),
+                                ?decision,
                                 cookie = meta.sock_cookie,
                                 "TCP handover OK"
                             );
+                            if decision == RouteDecision::BlockBackground {
+                                return;
+                            }
                             match TcpStream::connect(target).await {
                                 Ok(mut outbound) => {
                                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;

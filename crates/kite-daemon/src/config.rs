@@ -1,0 +1,124 @@
+//! Structured TOML configuration for KiteNext.
+//!
+//! Replaces the legacy 10k-line `.dae` DSL with a typed, serde-validated
+//! schema. Errors point directly to the offending field and line.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct KiteConfig {
+    pub listen: ListenConfig,
+    pub policy: PolicyConfig,
+    pub control: ControlConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ListenConfig {
+    /// Loopback TCP handover port (0 = ephemeral).
+    pub tcp_port: u16,
+    /// Optional dual-stack UDP TPROXY port (0 = disabled).
+    pub udp_port: u16,
+    /// Optional cgroup2 root override (auto-detected if None).
+    pub cgroup: Option<String>,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            tcp_port: 12346,
+            udp_port: 0,
+            cgroup: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PolicyConfig {
+    /// Raw UIDs forced direct (bypassed in kernel `UID_POLICY`).
+    pub skip_uids: Vec<u32>,
+    /// Full Android package names forced direct (resolved via `packages.list`).
+    pub direct_packages: Vec<String>,
+    /// Full Android package names forced through proxy (never enter `DirectMap`).
+    pub proxy_packages: Vec<String>,
+    /// Package -> pinned node name (exact match, no 15-byte truncation).
+    pub app_pins: BTreeMap<String, String>,
+    /// Restricted background packages (blocked when `uid != foreground_uid`).
+    pub background_block_packages: Vec<String>,
+    /// Additional unambiguous static IPv4/IPv6 CIDRs allowed in `DirectMap`.
+    pub direct_cidrs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlConfig {
+    /// Unix Domain Socket path for local control plane (`SO_PEERCRED` auth).
+    pub uds_path: String,
+    /// Allowed client UIDs (root=0 is always allowed).
+    pub allowed_uids: Vec<u32>,
+}
+
+impl Default for ControlConfig {
+    fn default() -> Self {
+        Self {
+            uds_path: "/data/adb/kite-next/run/ctl.sock".to_string(),
+            allowed_uids: Vec::new(),
+        }
+    }
+}
+
+impl KiteConfig {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("read config {}", path.display()))?;
+        Self::parse(&raw)
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        let cfg: Self = toml::from_str(raw).context("parse TOML config")?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_and_full_toml_configs() {
+        let cfg = KiteConfig::parse("").unwrap();
+        assert_eq!(cfg.listen.tcp_port, 12346);
+        assert_eq!(cfg.control.uds_path, "/data/adb/kite-next/run/ctl.sock");
+
+        let full = r#"
+[listen]
+tcp_port = 12399
+udp_port = 12347
+
+[policy]
+skip_uids = [10218]
+direct_packages = ["com.tencent.mm"]
+proxy_packages = ["org.telegram.messenger"]
+background_block_packages = ["com.example.noisy"]
+direct_cidrs = ["192.168.0.0/16"]
+
+[policy.app_pins]
+"com.example.game" = "hk-fast"
+
+[control]
+uds_path = "/run/kite-next/ctl.sock"
+allowed_uids = [10300]
+"#;
+        let cfg = KiteConfig::parse(full).unwrap();
+        assert_eq!(cfg.listen.tcp_port, 12399);
+        assert_eq!(cfg.policy.skip_uids, vec![10218]);
+        assert_eq!(cfg.policy.app_pins.get("com.example.game").map(String::as_str), Some("hk-fast"));
+        assert_eq!(cfg.control.allowed_uids, vec![10300]);
+    }
+}
