@@ -1,9 +1,9 @@
 //! Multi-node outbound group with RTT-based selection and `NetworkEpoch` reset.
 
-use crate::Outbound;
+use crate::{Outbound, TargetAddr};
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy)]
 struct NodeHealth {
@@ -70,6 +70,38 @@ impl NodeGroup {
         for node in &self.nodes {
             node.reset_session().await;
         }
+    }
+
+    /// Concurrently probe all nodes against `target` with `timeout`, updating
+    /// health RTTs and returning results sorted fastest-first (failures last).
+    pub async fn probe_all(
+        &self,
+        target: TargetAddr,
+        timeout: Duration,
+    ) -> Vec<(String, Option<Duration>)> {
+        let mut set = tokio::task::JoinSet::new();
+        for node in &self.nodes {
+            let n = Arc::clone(node);
+            let t = target.clone();
+            set.spawn(async move {
+                let start = Instant::now();
+                let res = tokio::time::timeout(timeout, n.connect_tcp(t)).await;
+                let rtt = match res {
+                    Ok(Ok(_stream)) => Some(start.elapsed()),
+                    _ => None,
+                };
+                (n.name().to_string(), rtt)
+            });
+        }
+        let mut results = Vec::with_capacity(self.nodes.len());
+        while let Some(joined) = set.join_next().await {
+            if let Ok((name, rtt)) = joined {
+                self.record_probe(&name, rtt);
+                results.push((name, rtt));
+            }
+        }
+        results.sort_by_key(|(_, rtt)| rtt.unwrap_or(Duration::MAX));
+        results
     }
 }
 

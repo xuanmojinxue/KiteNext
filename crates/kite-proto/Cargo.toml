@@ -17,6 +17,6 @@ quinn = { version = "0.11", default-features = false, features = ["runtime-tokio
 rand = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std"] }
 sha2 = "0.10"
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"

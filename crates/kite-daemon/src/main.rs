@@ -7,6 +7,7 @@ mod probe;
 mod rules;
 mod sniffer;
 mod sub;
+mod sub_sync;
 mod uds_ctl;
 mod udp_tproxy;
 
@@ -77,6 +78,18 @@ enum Command {
         /// Command JSON (default: status).
         #[arg(default_value = "{\"cmd\":\"status\"}")]
         cmd: String,
+    },
+    /// Concurrently probe all Hysteria2 nodes defined in a TOML config.
+    ProbeNodes {
+        /// TOML config file path.
+        #[arg(long)]
+        config: PathBuf,
+        /// Probe target (`host:port`).
+        #[arg(long, default_value = "www.google.com:443")]
+        target: String,
+        /// Per-node timeout in seconds.
+        #[arg(long, default_value_t = 5)]
+        timeout: u64,
     },
     /// Print build version and ABI sizes.
     Info,
@@ -185,6 +198,52 @@ async fn main() -> Result<()> {
                 println!("  v6 error: {e:#}");
             }
             let _ = udp_tproxy::recv_tproxy;
+        }
+        Command::ProbeNodes {
+            config,
+            target,
+            timeout,
+        } => {
+            let cfg = config::KiteConfig::load(&config)?;
+            let mut nodes: Vec<std::sync::Arc<dyn kite_proto::Outbound>> = Vec::new();
+            for (idx, h) in cfg
+                .proxy
+                .hysteria2
+                .iter()
+                .chain(cfg.proxy.hysteria2_nodes.iter())
+                .enumerate()
+            {
+                let name = h.name.clone().unwrap_or_else(|| format!("hy2-{idx}"));
+                let sni = h.sni.clone().unwrap_or_else(|| h.server.clone());
+                nodes.push(std::sync::Arc::new(
+                    kite_proto::hysteria2::Hysteria2Outbound::new(
+                        name,
+                        h.server.clone(),
+                        h.port,
+                        sni,
+                        h.password.clone(),
+                        h.obfs_password.clone(),
+                        h.insecure,
+                    ),
+                ));
+            }
+            let (host, port_s) = target
+                .rsplit_once(':')
+                .ok_or_else(|| anyhow::anyhow!("target must be host:port"))?;
+            let port: u16 = port_s.parse()?;
+            let group = kite_proto::group::NodeGroup::new("probe", nodes);
+            let results = group
+                .probe_all(
+                    kite_proto::TargetAddr::Domain(host.to_string(), port),
+                    std::time::Duration::from_secs(timeout),
+                )
+                .await;
+            for (name, rtt) in results {
+                match rtt {
+                    Some(d) => println!("  {name:<24} {}ms", d.as_millis()),
+                    None => println!("  {name:<24} TIMEOUT/FAIL"),
+                }
+            }
         }
         Command::Info => {
             println!("kite-next v{}", env!("CARGO_PKG_VERSION"));
