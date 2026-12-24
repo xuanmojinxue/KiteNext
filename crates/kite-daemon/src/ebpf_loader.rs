@@ -47,6 +47,8 @@ const BPF_PROG_GET_FD_BY_ID: libc::c_long = 13;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_F_ALLOW_MULTI: u32 = 1 << 1;
 
+const BPF_PROG_TYPE_SOCK_OPS: u32 = 13;
+const BPF_PROG_TYPE_CGROUP_SOCK_ADDR: u32 = 18;
 const DEFAULT_PROG_STATE_PATH: &str = "/data/adb/kite-next/run/prog_ids.txt";
 const KITE_PROG_NAMES: [&str; 3] = ["kite_connect4", "kite_connect6", "kite_sock_ops"];
 
@@ -123,23 +125,31 @@ fn bpf_syscall<T>(cmd: libc::c_long, attr: &mut T) -> Result<i64> {
     }
 }
 
-fn prog_info_name_and_id(fd: &OwnedFd) -> Result<(u32, String)> {
+fn prog_info_type_id_name(fd: &OwnedFd) -> Result<(u32, u32, String)> {
     let mut buf = [0u8; 256];
     let mut attr: BpfAttrGetInfo = unsafe { std::mem::zeroed() };
     attr.bpf_fd = fd.as_raw_fd() as u32;
     attr.info_len = buf.len() as u32;
     attr.info = buf.as_mut_ptr() as u64;
     bpf_syscall(BPF_OBJ_GET_INFO_BY_FD, &mut attr)?;
+    // Linux UAPI `struct bpf_prog_info`: `type` @ 0, `id` @ 4, `name[16]` @ 64.
+    let prog_type = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
     let id = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    // Linux UAPI `struct bpf_prog_info`: `name[16]` starts at byte offset 64.
     let raw_name = &buf[64..80];
     let end = raw_name.iter().position(|&b| b == 0).unwrap_or(raw_name.len());
     let name = String::from_utf8_lossy(&raw_name[..end]).into_owned();
-    Ok((id, name))
+    Ok((prog_type, id, name))
 }
 
-fn is_kite_prog_name(name: &str) -> bool {
-    KITE_PROG_NAMES.contains(&name)
+fn is_kite_prog_identity_ok(prog_type: u32, name: &str, attach_type: u32) -> bool {
+    match (name, attach_type) {
+        ("kite_connect4", BPF_CGROUP_INET4_CONNECT)
+        | ("kite_connect6", BPF_CGROUP_INET6_CONNECT) => {
+            prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR
+        }
+        ("kite_sock_ops", BPF_CGROUP_SOCK_OPS) => prog_type == BPF_PROG_TYPE_SOCK_OPS,
+        _ => false,
+    }
 }
 
 fn query_cgroup_progs(cgroup_fd: u32, attach_type: u32) -> Result<(Vec<u32>, u32)> {
@@ -169,18 +179,21 @@ fn prog_state_path(uds_path: &Path) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_PROG_STATE_PATH))
 }
 
-fn save_owned_prog_ids(path: &Path, ids: &[(String, u32)]) {
+fn save_owned_prog_ids(path: &Path, ids: &[(String, u32)]) -> Result<()> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create prog state dir {}", parent.display()))?;
     }
     let mut body = String::new();
     for (name, id) in ids {
         body.push_str(&format!("{id} {name}\n"));
     }
     let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        let _ = std::fs::rename(&tmp, path);
-    }
+    std::fs::write(&tmp, body)
+        .with_context(|| format!("write prog state temp {}", tmp.display()))?;
+    std::fs::rename(&tmp, path)
+        .with_context(|| format!("commit prog state {}", path.display()))?;
+    Ok(())
 }
 
 fn load_owned_prog_ids(path: &Path) -> Option<std::collections::HashSet<u32>> {
@@ -214,14 +227,23 @@ fn attach_prog_fd(cgroup_fd: u32, fd: &OwnedFd, attach_type: u32, flags: u32) ->
 }
 
 /// Detach ONLY KiteNext-owned BPF programs from the 3 M1 cgroup hooks
-/// (`connect4`, `connect6`, `sock_ops`). Foreign programs (e.g. Android `netd`)
-/// are strictly untouched.
-pub fn detach_m1_hooks(cgroup_path: &str) -> Result<()> {
+/// (`connect4`, `connect6`, `sock_ops`).
+///
+/// Fails closed if `prog_ids.txt` is missing or empty unless `force_name_match`
+/// is explicitly requested. Every candidate is verified against `prog_id`,
+/// exact `prog_name`, `prog_type`, and `attach_type`.
+pub fn detach_m1_hooks(cgroup_path: &str, force_name_match: bool) -> Result<()> {
     let cgroup_file =
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
     let cgroup_fd = cgroup_file.as_raw_fd() as u32;
     let state_path = Path::new(DEFAULT_PROG_STATE_PATH);
     let saved_ids = load_owned_prog_ids(state_path);
+    if saved_ids.is_none() && !force_name_match {
+        bail!(
+            "refusing to detach without {}; pass --force-name-match only for manual emergency recovery",
+            state_path.display()
+        );
+    }
     let hooks = [
         ("connect4", BPF_CGROUP_INET4_CONNECT),
         ("connect6", BPF_CGROUP_INET6_CONNECT),
@@ -244,23 +266,27 @@ pub fn detach_m1_hooks(cgroup_path: &str) -> Result<()> {
                 continue;
             };
             let owned = unsafe { OwnedFd::from_raw_fd(fd as i32) };
-            let Ok((info_id, prog_name)) = prog_info_name_and_id(&owned) else {
+            let Ok((prog_type, info_id, prog_name)) = prog_info_type_id_name(&owned) else {
                 warn!(hook = name, prog_id = id, "cannot read bpf_prog_info; refusing to detach");
                 continue;
             };
-            let name_ok = is_kite_prog_name(&prog_name);
-            let id_ok = saved_ids.as_ref().is_none_or(|s| s.contains(&info_id));
-            if !name_ok || !id_ok {
+            let identity_ok = is_kite_prog_identity_ok(prog_type, &prog_name, attach_type);
+            let id_ok = match saved_ids.as_ref() {
+                Some(s) => s.contains(&info_id),
+                None => force_name_match,
+            };
+            if !identity_ok || !id_ok {
                 info!(
                     hook = name,
                     prog_id = info_id,
+                    prog_type,
                     prog_name = %prog_name,
                     "skipping non-KiteNext BPF program"
                 );
                 continue;
             }
             match detach_prog_fd(cgroup_fd, &owned, attach_type) {
-                Ok(_) => info!(hook = name, prog_id = info_id, prog_name = %prog_name, "detached KiteNext program"),
+                Ok(_) => info!(hook = name, prog_id = info_id, prog_type, prog_name = %prog_name, "detached KiteNext program"),
                 Err(e) => warn!(hook = name, prog_id = info_id, error = %e, "detach failed"),
             }
         }
@@ -759,10 +785,15 @@ pub async fn run_m1_test(
         owned_prog_ids.push(("kite_sock_ops".into(), info.id()));
     }
     let state_file = prog_state_path(Path::new(&control_cfg.uds_path));
-    if !owned_prog_ids.is_empty() {
-        save_owned_prog_ids(&state_file, &owned_prog_ids);
-        info!(prog_ids = ?owned_prog_ids, "recorded KiteNext BPF program IDs for safe detach");
+    if owned_prog_ids.len() != KITE_PROG_NAMES.len() {
+        bail!(
+            "failed to query all {} KiteNext BPF program IDs (got {})",
+            KITE_PROG_NAMES.len(),
+            owned_prog_ids.len()
+        );
     }
+    save_owned_prog_ids(&state_file, &owned_prog_ids)?;
+    info!(prog_ids = ?owned_prog_ids, "recorded KiteNext BPF program IDs for safe detach");
 
     info!(
         cgroup = cgroup_path,

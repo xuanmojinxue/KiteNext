@@ -59,6 +59,9 @@ enum Command {
         /// cgroup2 root path (auto-detected if omitted).
         #[arg(long)]
         cgroup: Option<String>,
+        /// Emergency override: allow detaching by exact KiteNext prog name+type when prog_ids.txt is missing.
+        #[arg(long)]
+        force_name_match: bool,
     },
     /// List Android UID -> full package name mappings from /data/system/packages.list.
     Packages {
@@ -186,11 +189,14 @@ async fn main() -> Result<()> {
             let resp = uds_ctl::send_command(&sock, line).await?;
             println!("{}", serde_json::to_string_pretty(&resp)?);
         }
-        Command::Detach { cgroup } => {
+        Command::Detach {
+            cgroup,
+            force_name_match,
+        } => {
             let cg = cgroup
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
-            ebpf_loader::detach_m1_hooks(&cg)?;
+            ebpf_loader::detach_m1_hooks(&cg, force_name_match)?;
         }
         Command::Packages { filter } => {
             let map = pkg_map::PackageMap::load_default();

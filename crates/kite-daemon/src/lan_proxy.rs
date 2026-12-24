@@ -55,16 +55,29 @@ fn is_allowed_lan_peer(ip: IpAddr) -> bool {
     }
 }
 
+fn is_forbidden_direct_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified(),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                v4.is_loopback() || v4.is_unspecified()
+            } else {
+                v6.is_loopback() || v6.is_unspecified()
+            }
+        }
+    }
+}
+
 fn is_loopback_target(target: &TargetAddr) -> bool {
     match target {
-        TargetAddr::Socket(sa) => sa.ip().is_loopback() || sa.ip().is_unspecified(),
+        TargetAddr::Socket(sa) => is_forbidden_direct_ip(sa.ip()),
         TargetAddr::Domain(host, _) => {
             let h = host.trim().to_ascii_lowercase();
             if h == "localhost" || h.ends_with(".localhost") {
                 return true;
             }
             if let Ok(ip) = h.parse::<IpAddr>() {
-                return ip.is_loopback() || ip.is_unspecified();
+                return is_forbidden_direct_ip(ip);
             }
             false
         }
@@ -279,7 +292,34 @@ async fn dial_and_relay(
     let mut outbound = if let Some(ob) = selected {
         ob.connect_tcp(target).await?
     } else {
-        DirectOutbound::default().connect_tcp(target).await?
+        // Resolve locally before direct connect to block DNS-rebinding SSRF to loopback.
+        let safe_target = match target {
+            TargetAddr::Socket(sa) => {
+                if is_forbidden_direct_ip(sa.ip()) {
+                    anyhow::bail!("blocked direct loopback target {sa}");
+                }
+                TargetAddr::Socket(sa)
+            }
+            TargetAddr::Domain(host, port) => {
+                let mut chosen: Option<SocketAddr> = None;
+                let addrs = tokio::time::timeout(
+                    SHARE_HANDSHAKE_TIMEOUT,
+                    tokio::net::lookup_host((host.as_str(), port)),
+                )
+                .await??;
+                for sa in addrs {
+                    if is_forbidden_direct_ip(sa.ip()) {
+                        anyhow::bail!("blocked DNS-rebound loopback target {host} -> {sa}");
+                    }
+                    if chosen.is_none() {
+                        chosen = Some(sa);
+                    }
+                }
+                let sa = chosen.ok_or_else(|| anyhow::anyhow!("cannot resolve {host}:{port}"))?;
+                TargetAddr::Socket(sa)
+            }
+        };
+        DirectOutbound::default().connect_tcp(safe_target).await?
     };
     if let Some(data) = initial_payload {
         outbound.write_all(data).await?;
