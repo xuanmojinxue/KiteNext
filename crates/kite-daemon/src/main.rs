@@ -237,6 +237,31 @@ async fn main() -> Result<()> {
                     ),
                 ));
             }
+            for (idx, v) in cfg.proxy.vless_reality_nodes.iter().enumerate() {
+                let name = v.name.clone().unwrap_or_else(|| format!("reality-{idx}"));
+                let Some(pbk) = kite_proto::reality::decode_public_key_b64url(&v.pbk) else {
+                    continue;
+                };
+                let Some(sid) = kite_proto::reality::parse_short_id_hex(&v.sid) else {
+                    continue;
+                };
+                let params = kite_proto::reality::RealityParams {
+                    public_key: pbk,
+                    short_id: sid,
+                    server_name: v.sni.clone(),
+                    flow: v.flow.clone(),
+                    fingerprint: v.fp.clone(),
+                };
+                if let Ok(ob) = kite_proto::reality_tls::VlessRealityOutbound::new(
+                    name,
+                    v.server.clone(),
+                    v.port,
+                    &v.uuid,
+                    params,
+                ) {
+                    nodes.push(std::sync::Arc::new(ob));
+                }
+            }
             let (host, port_s) = target
                 .rsplit_once(':')
                 .ok_or_else(|| anyhow::anyhow!("target must be host:port"))?;

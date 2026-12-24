@@ -348,6 +348,37 @@ pub async fn run_m1_test(
         }
         hy2_nodes.push(node);
     }
+    for (idx, v) in proxy_cfg.vless_reality_nodes.iter().enumerate() {
+        let name = v.name.clone().unwrap_or_else(|| format!("reality-{idx}"));
+        let Some(pbk) = kite_proto::reality::decode_public_key_b64url(&v.pbk) else {
+            warn!(node = %name, "skipping VLESS Reality node: invalid pbk");
+            continue;
+        };
+        let Some(sid) = kite_proto::reality::parse_short_id_hex(&v.sid) else {
+            warn!(node = %name, "skipping VLESS Reality node: invalid sid");
+            continue;
+        };
+        let params = kite_proto::reality::RealityParams {
+            public_key: pbk,
+            short_id: sid,
+            server_name: v.sni.clone(),
+            flow: v.flow.clone(),
+            fingerprint: v.fp.clone(),
+        };
+        match kite_proto::reality_tls::VlessRealityOutbound::new(
+            name.clone(),
+            v.server.clone(),
+            v.port,
+            &v.uuid,
+            params,
+        ) {
+            Ok(ob) => {
+                info!(node = %name, server = %v.server, port = v.port, sni = %v.sni, "configured VLESS Reality node");
+                hy2_nodes.push(Arc::new(ob));
+            }
+            Err(e) => warn!(node = %name, error = %e, "skipping VLESS Reality node"),
+        }
+    }
     let node_group = (!hy2_nodes.is_empty()).then(|| Arc::new(NodeGroup::new("auto", hy2_nodes)));
     let pkgs = Arc::new(PackageMap::load_default());
     let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
