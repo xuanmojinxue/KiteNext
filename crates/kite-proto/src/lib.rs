@@ -8,7 +8,6 @@ pub mod group;
 pub mod hysteria2;
 pub mod reality;
 pub mod reality_tls;
-pub mod trojan;
 pub mod vless;
 pub mod x25519;
 

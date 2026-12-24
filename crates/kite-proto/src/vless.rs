@@ -1,18 +1,12 @@
-//! Pure-Rust VLESS TCP client (request encoding, response header stripping,
-//! and TLS outbound via `rustls` + `ring`).
+//! Pure-Rust VLESS TCP framing (request encoding & response header stripping)
+//! used by [`crate::reality_tls::VlessRealityOutbound`].
 
-use crate::{AsyncStream, BoxFuture, Outbound, TargetAddr};
+use crate::TargetAddr;
 use anyhow::{Context, Result};
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::RootCertStore;
-use tokio_rustls::rustls::pki_types::ServerName;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 pub const VLESS_VERSION: u8 = 0x00;
 pub const VLESS_CMD_TCP: u8 = 0x01;
@@ -170,76 +164,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for VlessStream<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
-
-/// Pure-Rust VLESS-over-TLS outbound (`rustls` + `ring` backend).
-pub struct VlessTlsOutbound {
-    name: String,
-    server_host: String,
-    server_port: u16,
-    sni: String,
-    uuid: [u8; 16],
-    tls: TlsConnector,
-}
-
-impl VlessTlsOutbound {
-    pub fn new(
-        name: impl Into<String>,
-        server_host: impl Into<String>,
-        server_port: u16,
-        sni: impl Into<String>,
-        uuid_str: &str,
-    ) -> Result<Self> {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = ClientConfig::builder_with_provider(Arc::new(
-            tokio_rustls::rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .context("rustls protocol versions")?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        Ok(Self {
-            name: name.into(),
-            server_host: server_host.into(),
-            server_port,
-            sni: sni.into(),
-            uuid: parse_uuid(uuid_str)?,
-            tls: TlsConnector::from(Arc::new(cfg)),
-        })
-    }
-}
-
-impl Outbound for VlessTlsOutbound {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>> {
-        let host = self.server_host.clone();
-        let port = self.server_port;
-        let sni = self.sni.clone();
-        let uuid = self.uuid;
-        let tls = self.tls.clone();
-        Box::pin(async move {
-            let tcp = TcpStream::connect((host.as_str(), port))
-                .await
-                .with_context(|| format!("connect VLESS server {host}:{port}"))?;
-            let _ = tcp.set_nodelay(true);
-            let server_name = ServerName::try_from(sni.clone())
-                .map_err(|_| anyhow::anyhow!("invalid VLESS SNI: {sni}"))?;
-            let mut tls_stream = tls
-                .connect(server_name, tcp)
-                .await
-                .with_context(|| format!("TLS handshake with {sni}"))?;
-            let req = encode_request_header(&uuid, &target)?;
-            tls_stream
-                .write_all(&req)
-                .await
-                .context("write VLESS request header")?;
-            Ok(Box::new(VlessStream::new(tls_stream)) as Box<dyn AsyncStream>)
-        })
     }
 }
 
