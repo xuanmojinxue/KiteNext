@@ -43,5 +43,5 @@
 - [x] **M5.3 守护进程自动选路**：启动时及真实 `NetworkEpoch` 变化后自动触发 `NodeGroup::probe_all`，切换最快健康节点
 - [x] **M5.4 UDP `TPROXY` 全链路转发**：双向 `udp_relay.rs`（上行 `Hy2::send_udp` + 下行 `recv_udp` 与 `IP_TRANSPARENT` 源地址还原）已实现并单测通过（待 6.6 真机 QUIC/DNS 验收）
 - [x] **M5.5 外部国内规则集**：支持 `direct_domains_file` / `proxy_domains_file` 后缀规则文件加载（支持 `#` 注释，`proxy` 优先）
-- [ ] **M5.6 `GhostPlane` 接入**：新增可选 `KiteNextClient`（走 UDS），与旧 `KiteCore` 并存切换
+- [x] **M5.6 `GhostPlane` 接入**：已新增独立 `KiteNextClient.java`（Android `LocalSocket` UDS + `SO_PEERCRED`，SDK 34 `javac -Xlint:all` 0 警告通过），与旧 `KiteCoreClient` 无损并存；待 UI 开关绑定与打包发布
 - [ ] **M5.7 主力机高通 6.6 真机压测**：`fisa_udp_trigger.py` GSO 压测、长时间通话、Wi-Fi/5G 切换、息屏待机唤醒、`kill -9` `BPF_LINK` 自动摘除验收
