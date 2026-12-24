@@ -1,6 +1,8 @@
 #![no_std]
 #![no_main]
 
+#[cfg(feature = "modern-pid-bypass")]
+use aya_ebpf::helpers::bpf_get_current_pid_tgid;
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB},
     helpers::{bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns},
@@ -124,13 +126,19 @@ pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
     if sa.protocol != IPPROTO_TCP {
         return 1;
     }
-    // Note: Linux 5.4 `cgroup_sock_addr` does not allow `bpf_get_current_pid_tgid`
-    // (added in 5.7+). On M1 test, check `uid` and bypass daemon's own
-    // `uid` when running as root (`euid == 0`) or via `kite_pid` on 5.7+.
-    // TODO(M2): attach daemon inside a dedicated bypass cgroup / SO_MARK check.
     let uid = bpf_get_current_uid_gid() as u32;
-    if uid == 0 {
-        return 1;
+    #[cfg(feature = "modern-pid-bypass")]
+    {
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        if tgid == p.kite_pid {
+            return 1;
+        }
+    }
+    #[cfg(not(feature = "modern-pid-bypass"))]
+    {
+        if uid == 0 {
+            return 1;
+        }
     }
     let orig_ip_bytes = sa.user_ip4.to_ne_bytes();
     if should_bypass_v4(orig_ip_bytes, uid, p.policy_epoch) {
@@ -169,8 +177,18 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
         return 1;
     }
     let uid = bpf_get_current_uid_gid() as u32;
-    if uid == 0 {
-        return 1;
+    #[cfg(feature = "modern-pid-bypass")]
+    {
+        let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+        if tgid == p.kite_pid {
+            return 1;
+        }
+    }
+    #[cfg(not(feature = "modern-pid-bypass"))]
+    {
+        if uid == 0 {
+            return 1;
+        }
     }
     let orig_ip6: [u8; 16] = unsafe {
         core::mem::transmute::<[u32; 4], [u8; 16]>(sa.user_ip6)

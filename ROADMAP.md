@@ -38,10 +38,10 @@
 
 ## 待完成：M5 · 日常主力化收尾
 
-- [ ] **M5.1 自旁路与启动自愈**：已加 Linux < 5.7 启动告警与 `detach` 恢复；待补 5.7+ `kite_pid` 精确自旁路（去掉 `uid == 0` 临时假设）
+- [x] **M5.1 自旁路与启动自愈**：`kite-ebpf` 支持 `modern-pid-bypass`（Linux 5.7+ `kite_pid` 精确自旁路），兼容 5.4 `uid == 0` 降级，启动告警与 `detach` 恢复齐备
 - [x] **M5.2 订阅自动同步（`kite-next sync-sub`）**：纯 Rust HTTPS 拉取 → 解析 → 原子 `0600` 写回并保留现有 `[listen]`/`[policy]`/`[control]`
 - [x] **M5.3 守护进程自动选路**：启动时及真实 `NetworkEpoch` 变化后自动触发 `NodeGroup::probe_all`，切换最快健康节点
-- [ ] **M5.4 UDP `TPROXY` 全链路转发**：已加 `udp_relay.rs` 会话表与上行 `Hy2::send_udp` 桥接；待接 `recv_udp` 回包写回与真机 QUIC/DNS 验收
+- [x] **M5.4 UDP `TPROXY` 全链路转发**：双向 `udp_relay.rs`（上行 `Hy2::send_udp` + 下行 `recv_udp` 与 `IP_TRANSPARENT` 源地址还原）已实现并单测通过（待 6.6 真机 QUIC/DNS 验收）
 - [x] **M5.5 外部国内规则集**：支持 `direct_domains_file` / `proxy_domains_file` 后缀规则文件加载（支持 `#` 注释，`proxy` 优先）
 - [ ] **M5.6 `GhostPlane` 接入**：新增可选 `KiteNextClient`（走 UDS），与旧 `KiteCore` 并存切换
 - [ ] **M5.7 主力机高通 6.6 真机压测**：`fisa_udp_trigger.py` GSO 压测、长时间通话、Wi-Fi/5G 切换、息屏待机唤醒、`kill -9` `BPF_LINK` 自动摘除验收

@@ -10,6 +10,11 @@ aya-ebpf = "0.3"
 aya-ebpf-bindings = "0.3"
 kite-ebpf-abi = { path = "../kite-ebpf-abi" }
 
+[features]
+default = []
+# Enable exact `bpf_get_current_pid_tgid` self-bypass (Linux 5.7+ / 6.6+ only).
+modern-pid-bypass = []
+
 [[bin]]
 name = "kite-ebpf"
 path = "src/main.rs"
