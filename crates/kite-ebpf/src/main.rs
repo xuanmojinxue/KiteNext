@@ -4,7 +4,7 @@
 #[cfg(feature = "modern-pid-bypass")]
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
 #[cfg(feature = "tproxy-mark")]
-use aya_ebpf::helpers::{bpf_getsockopt, bpf_setsockopt};
+use aya_ebpf::helpers::{bpf_get_current_comm, bpf_getsockopt, bpf_setsockopt};
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB},
     helpers::{bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns},
@@ -32,6 +32,13 @@ static PARAMS: Array<KiteParams> = Array::with_max_entries(1, 0);
 
 #[map]
 static UID_POLICY: HashMap<u32, u32> = HashMap::with_max_entries(4096, 0);
+
+/// Optional Linux process `comm` bypass table (`TASK_COMM_LEN` = 16 bytes,
+/// null-padded) populated from `policy.direct_processes` for desktop Linux
+/// `pname` direct routing (`wechat`, `qq`, `linuxqq`, `baidunetdisk`, ...).
+#[cfg(feature = "tproxy-mark")]
+#[map]
+static DIRECT_COMM: HashMap<[u8; 16], u8> = HashMap::with_max_entries(256, 0);
 
 #[map]
 static DIRECT_V4: LpmTrie<[u8; 4], DirectEntry> =
@@ -72,6 +79,25 @@ fn is_direct_entry_valid(entry: &DirectEntry, policy_epoch: u32) -> bool {
         return false;
     }
     unsafe { bpf_ktime_get_ns() < entry.expires_ns }
+}
+
+#[cfg(feature = "tproxy-mark")]
+#[inline(always)]
+fn is_direct_comm() -> bool {
+    let Ok(raw) = bpf_get_current_comm() else {
+        return false;
+    };
+    let mut key = [0u8; 16];
+    let mut i = 0;
+    while i < 15 {
+        let b = raw[i];
+        if b == 0 {
+            break;
+        }
+        key[i] = b;
+        i += 1;
+    }
+    unsafe { DIRECT_COMM.get(&key).is_some() }
 }
 
 #[inline(always)]
@@ -231,6 +257,13 @@ pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
         return 1;
     }
     #[cfg(feature = "tproxy-mark")]
+    if is_direct_comm() {
+        if is_udp {
+            let _ = set_pending_mark(&ctx, old_mark, false);
+        }
+        return 1;
+    }
+    #[cfg(feature = "tproxy-mark")]
     if is_udp {
         if (p.flags & param_flags::TPROXY_UDP) == 0 || uid == 0 {
             return 1;
@@ -326,6 +359,13 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
     };
     let v4_mapped = is_v4_mapped_v6(&orig_ip6);
 
+    #[cfg(feature = "tproxy-mark")]
+    if is_direct_comm() {
+        if is_udp {
+            let _ = set_pending_mark(&ctx, old_mark, false);
+        }
+        return 1;
+    }
     #[cfg(feature = "tproxy-mark")]
     if is_udp {
         if (p.flags & param_flags::TPROXY_UDP) == 0 || uid == 0 {
@@ -458,6 +498,10 @@ pub fn kite_sendmsg4(ctx: SockAddrContext) -> i32 {
     if (old_mark & p.bypass_mark) != 0 {
         return 1;
     }
+    if is_direct_comm() {
+        let _ = set_pending_mark(&ctx, old_mark, false);
+        return 1;
+    }
     let sa = unsafe { &*ctx.sock_addr };
     let orig_ip_bytes = sa.user_ip4.to_ne_bytes();
     let bypass = should_bypass_v4(orig_ip_bytes, uid, p.policy_epoch);
@@ -484,6 +528,10 @@ pub fn kite_sendmsg6(ctx: SockAddrContext) -> i32 {
     }
     let old_mark = read_so_mark(&ctx);
     if (old_mark & p.bypass_mark) != 0 {
+        return 1;
+    }
+    if is_direct_comm() {
+        let _ = set_pending_mark(&ctx, old_mark, false);
         return 1;
     }
     let sa = unsafe { &*ctx.sock_addr };

@@ -650,18 +650,8 @@ pub async fn run_m1_test(
     proxy_cfg: &ProxyConfig,
 ) -> Result<()> {
     let skip_uids = &policy_cfg.skip_uids;
-    let mut direct_domains = policy_cfg.direct_domains.clone();
-    if let Some(ref p) = policy_cfg.direct_domains_file {
-        direct_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
-    }
-    let mut proxy_domains = policy_cfg.proxy_domains.clone();
-    if let Some(ref p) = policy_cfg.proxy_domains_file {
-        proxy_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
-    }
-    let domain_rules = Arc::new(ArcSwap::from_pointee(DomainRules::build(
-        &direct_domains,
-        &proxy_domains,
-        policy_cfg.direct_cn_defaults,
+    let domain_rules = Arc::new(ArcSwap::from_pointee(DomainRules::from_policy_config(
+        policy_cfg,
     )));
     let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();
     let mut hy2_concrete: Vec<Arc<Hysteria2Outbound>> = Vec::new();
@@ -865,6 +855,28 @@ pub async fn run_m1_test(
 
     seed_static_direct_maps(&mut ebpf, policy_cfg)?;
 
+    // Seed optional Linux `DIRECT_COMM` bypass table for desktop `pname` direct routing.
+    if !policy_cfg.direct_processes.is_empty()
+        && let Some(map) = ebpf.map_mut("DIRECT_COMM")
+        && let Ok(mut comm_map) = BpfHashMap::<_, [u8; 16], u8>::try_from(map)
+    {
+        let mut seeded_comms = 0usize;
+        for name in &policy_cfg.direct_processes {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut key = [0u8; 16];
+            let bytes = trimmed.as_bytes();
+            let n = bytes.len().min(15);
+            key[..n].copy_from_slice(&bytes[..n]);
+            if comm_map.insert(&key, &1u8, 0).is_ok() {
+                seeded_comms += 1;
+            }
+        }
+        info!(count = seeded_comms, "seeded kernel DIRECT_COMM bypass table");
+    }
+
     let uid_policy_map: Option<crate::uds_ctl::UidPolicyMap> = ebpf
         .take_map("UID_POLICY")
         .and_then(|m| BpfHashMap::<MapData, u32, u32>::try_from(m).ok())
@@ -1000,11 +1012,15 @@ pub async fn run_m1_test(
         handles.push(sp);
     }
     if let Some((uv4, uv6, _)) = udp_tproxy_sockets {
+        let block_udp_ports: std::sync::Arc<std::collections::HashSet<u16>> =
+            Arc::new(policy_cfg.block_udp_ports.iter().copied().collect());
         let udp_handles = crate::udp_relay::spawn_udp_tproxy_relay_with_sockets(
             uv4,
             uv6,
             crate::udp_relay::UdpRelayContext {
                 rules: Arc::clone(&domain_rules),
+                policy: Arc::clone(&policy),
+                block_udp_ports,
                 node_group: node_group.clone(),
                 hy2_nodes: hy2_concrete.clone(),
                 dns_cache: Arc::clone(&dns_cache),
@@ -1150,7 +1166,10 @@ pub async fn run_m1_test(
                             };
                             let snap = policy.load();
                             let mut pkgs_snap = pkgs.load();
-                            if uid != u32::MAX && pkgs_snap.get(uid).is_none() {
+                            if uid != u32::MAX
+                                && pkgs_snap.get(uid).is_none()
+                                && Path::new(crate::pkg_map::DEFAULT_PACKAGES_LIST).exists()
+                            {
                                 let now_s = std::time::SystemTime::now()
                                     .duration_since(std::time::UNIX_EPOCH)
                                     .map(|d| d.as_secs())
@@ -1197,20 +1216,43 @@ pub async fn run_m1_test(
                             };
                             let domain = sniffed.or(cached_domain);
                             let rules_snap = domain_rules.load();
+                            let blocked = domain
+                                .as_deref()
+                                .is_some_and(|d| rules_snap.is_blocked(d));
+                            let cur_mode = routing_mode.load(Ordering::Relaxed);
+                            let pin_node: Option<String> = match decision {
+                                RouteDecision::PinnedNode(ref n) => Some(n.clone()),
+                                RouteDecision::SafeSlowPath | RouteDecision::Proxy
+                                    if cur_mode == MODE_RULE =>
+                                {
+                                    domain
+                                        .as_deref()
+                                        .and_then(|d| rules_snap.match_pin(d).map(str::to_string))
+                                        .or_else(|| {
+                                            snap.match_cidr_pin(target.ip()).map(str::to_string)
+                                        })
+                                }
+                                _ => None,
+                            };
                             let domain_match = domain
                                 .as_deref()
                                 .map(|d| rules_snap.match_domain(d))
                                 .unwrap_or(DomainMatch::Unmatched);
-                            let cur_mode = routing_mode.load(Ordering::Relaxed);
                             let use_proxy = match cur_mode {
                                 MODE_DIRECT => false,
                                 MODE_GLOBAL => true,
-                                _ => match (decision.clone(), domain_match) {
-                                    (RouteDecision::Direct | RouteDecision::BlockBackground, _) => false,
-                                    (RouteDecision::Proxy | RouteDecision::PinnedNode(_), _) => true,
-                                    (RouteDecision::SafeSlowPath, DomainMatch::Direct) => false,
-                                    (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
-                                },
+                                _ => {
+                                    if pin_node.is_some() {
+                                        true
+                                    } else {
+                                        match (decision.clone(), domain_match) {
+                                            (RouteDecision::Direct | RouteDecision::BlockBackground, _) => false,
+                                            (RouteDecision::Proxy | RouteDecision::PinnedNode(_), _) => true,
+                                            (RouteDecision::SafeSlowPath, DomainMatch::Direct) => false,
+                                            (RouteDecision::SafeSlowPath, DomainMatch::Proxy | DomainMatch::Unmatched) => true,
+                                        }
+                                    }
+                                }
                             };
                             let pkg_str = pkg.unwrap_or("<unknown>");
                             info!(
@@ -1221,11 +1263,24 @@ pub async fn run_m1_test(
                                 domain = domain.as_deref().unwrap_or("<none>"),
                                 ?decision,
                                 ?domain_match,
+                                pin = pin_node.as_deref().unwrap_or("<none>"),
+                                blocked,
                                 use_proxy,
                                 cookie,
                                 "TCP handover OK"
                             );
-                            if decision == RouteDecision::BlockBackground {
+                            if decision == RouteDecision::BlockBackground || (cur_mode == MODE_RULE && blocked) {
+                                runtime_stats.push_conn(ConnRecord {
+                                    pkg: pkg_str.to_string(),
+                                    domain: domain.clone().unwrap_or_default(),
+                                    target: target.to_string(),
+                                    route: "block".into(),
+                                    node: "block".into(),
+                                    ts: std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_secs())
+                                        .unwrap_or(0),
+                                });
                                 return;
                             }
                             let dial_target = match domain.clone() {
@@ -1234,11 +1289,10 @@ pub async fn run_m1_test(
                             };
                             let mut switch_rx = switch_tx.subscribe();
                             let start_epoch = *switch_rx.borrow_and_update();
-                            let cancel_on_proxy =
-                                use_proxy && !matches!(decision, RouteDecision::PinnedNode(_));
+                            let cancel_on_proxy = use_proxy && pin_node.is_none();
                             let selected = if !use_proxy {
                                 None
-                            } else if let RouteDecision::PinnedNode(ref pin_name) = decision {
+                            } else if let Some(ref pin_name) = pin_node {
                                 node_group
                                     .as_ref()
                                     .and_then(|g| g.find_by_name(pin_name).or_else(|| g.select_best()))

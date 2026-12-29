@@ -114,6 +114,26 @@ pub struct PolicyConfig {
     pub direct_domains_file: Option<String>,
     /// Optional path to a newline-delimited proxy suffix list file.
     pub proxy_domains_file: Option<String>,
+    /// Linux process `comm` names forced direct in kernel `DIRECT_COMM`
+    /// (matched on first 15 bytes like `TASK_COMM_LEN - 1`, e.g. `wechat`,
+    /// `qq`, `linuxqq`, `baidunetdisk`, `systemd-resolved`).
+    pub direct_processes: Vec<String>,
+    /// Domain suffix -> pinned node name (beats `proxy_domains` / `direct_domains`).
+    pub domain_pins: BTreeMap<String, String>,
+    /// Suffix list file path -> pinned node name (e.g. `meta_domains.txt` -> SG node).
+    pub domain_pin_files: BTreeMap<String, String>,
+    /// CIDR list file path -> pinned node name (e.g. `meta_cidrs.txt` -> SG node).
+    pub cidr_pin_files: BTreeMap<String, String>,
+    /// Inline domain suffixes blocked at DNS/TCP/UDP layer (ads / telemetry).
+    pub block_domains: Vec<String>,
+    /// Optional path to a newline-delimited blocked suffix list file.
+    pub block_domains_file: Option<String>,
+    /// Inline domain suffixes whose QUIC (UDP/443) traffic is dropped.
+    pub block_quic_domains: Vec<String>,
+    /// Optional path to a newline-delimited QUIC-blocked suffix list file.
+    pub block_quic_domains_file: Option<String>,
+    /// UDP destination ports dropped in TPROXY relay (e.g. WebRTC STUN ports).
+    pub block_udp_ports: Vec<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

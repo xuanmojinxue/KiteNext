@@ -379,19 +379,7 @@ async fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 }
                 state.policy.store(next_snap);
 
-                let mut direct_domains = cfg.policy.direct_domains.clone();
-                if let Some(ref p) = cfg.policy.direct_domains_file {
-                    direct_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
-                }
-                let mut proxy_domains = cfg.policy.proxy_domains.clone();
-                if let Some(ref p) = cfg.policy.proxy_domains_file {
-                    proxy_domains.extend(DomainRules::load_suffix_file(Path::new(p)));
-                }
-                let next_rules = Arc::new(DomainRules::build(
-                    &direct_domains,
-                    &proxy_domains,
-                    cfg.policy.direct_cn_defaults,
-                ));
+                let next_rules = Arc::new(DomainRules::from_policy_config(&cfg.policy));
                 state.rules.store(next_rules);
 
                 info!(epoch = next_epoch, "reloaded PolicySnapshot + DomainRules via UDS");

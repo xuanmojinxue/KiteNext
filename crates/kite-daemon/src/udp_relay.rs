@@ -14,8 +14,9 @@
 //!   - Replies are sent back via `IP_TRANSPARENT` + `BYPASS_MARK` with source
 //!     spoofed to the real remote endpoint.
 
+use crate::policy::PolicySnapshot;
 use crate::rules::{DomainMatch, DomainRules};
-use crate::uds_ctl::{MODE_DIRECT, MODE_GLOBAL};
+use crate::uds_ctl::{MODE_DIRECT, MODE_GLOBAL, MODE_RULE};
 use crate::udp_tproxy::{bind_tproxy_udp, recv_tproxy};
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -23,7 +24,7 @@ use kite_dns::{AttributionCache, DomainClass};
 use kite_proto::group::NodeGroup;
 use kite_proto::hysteria2::{Hy2UdpMessage, Hysteria2Outbound};
 use kite_proto::{Outbound, TargetAddr, set_bypass_mark};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
@@ -49,11 +50,11 @@ const PROXY_DNS_UPSTREAMS: [SocketAddr; 2] = [
 
 #[derive(Debug, Default)]
 struct DnsRespCache {
-    entries: HashMap<(String, u16, bool), (Vec<u8>, Instant)>,
+    entries: HashMap<(String, u16, bool, Option<String>), (Vec<u8>, Instant)>,
 }
 
 impl DnsRespCache {
-    fn get(&self, key: &(String, u16, bool), tx_id: &[u8]) -> Option<Vec<u8>> {
+    fn get(&self, key: &(String, u16, bool, Option<String>), tx_id: &[u8]) -> Option<Vec<u8>> {
         let (resp, exp) = self.entries.get(key)?;
         if Instant::now() >= *exp || resp.len() < 2 || tx_id.len() != 2 {
             return None;
@@ -64,7 +65,7 @@ impl DnsRespCache {
         Some(out)
     }
 
-    fn insert(&mut self, key: (String, u16, bool), resp: Vec<u8>, ttl: Duration) {
+    fn insert(&mut self, key: (String, u16, bool, Option<String>), resp: Vec<u8>, ttl: Duration) {
         if resp.len() < 12 {
             return;
         }
@@ -95,6 +96,8 @@ fn parse_dns_qtype(pkt: &[u8]) -> Option<u16> {
 #[derive(Clone)]
 pub struct UdpRelayContext {
     pub rules: Arc<ArcSwap<DomainRules>>,
+    pub policy: Arc<ArcSwap<PolicySnapshot>>,
+    pub block_udp_ports: Arc<HashSet<u16>>,
     pub node_group: Option<Arc<NodeGroup>>,
     pub hy2_nodes: Vec<Arc<Hysteria2Outbound>>,
     pub dns_cache: Arc<Mutex<AttributionCache>>,
@@ -421,11 +424,38 @@ async fn forward_dns_direct(query: &[u8], upstream: SocketAddr) -> Result<Vec<u8
     Ok(buf)
 }
 
+fn build_empty_dns_reply(query: &[u8], rcode: u8) -> Option<Vec<u8>> {
+    if query.len() < 12 {
+        return None;
+    }
+    let qend = skip_dns_name(query, 12)? + 4;
+    if qend > query.len() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(qend);
+    out.extend_from_slice(&query[..2]); // tx_id
+    out.extend_from_slice(&[0x81, 0x80 | (rcode & 0x0f)]); // QR=1, RD=1, RA=1, RCODE
+    out.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]); // QD=1, AN/NS/AR=0
+    out.extend_from_slice(&query[12..qend]);
+    Some(out)
+}
+
 async fn forward_dns_via_proxy(
     query: &[u8],
     group: &NodeGroup,
+    pin_node: Option<&str>,
 ) -> Result<Vec<u8>> {
-    let candidates = group.ordered_healthy();
+    let mut candidates = Vec::new();
+    if let Some(pin) = pin_node
+        && let Some(node) = group.find_by_name(pin)
+    {
+        candidates.push(node);
+    }
+    for n in group.ordered_healthy() {
+        if !candidates.iter().any(|c| c.name() == n.name()) {
+            candidates.push(n);
+        }
+    }
     let mut last_err = anyhow::anyhow!("no proxy node available for DNS");
     for node in candidates.into_iter().take(2) {
         for &upstream in &PROXY_DNS_UPSTREAMS {
@@ -448,7 +478,16 @@ async fn forward_dns_via_proxy(
             })
             .await;
             match res {
-                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Ok(resp)) => {
+                    let rcode = resp.get(3).map(|b| b & 0x0f).unwrap_or(2);
+                    if rcode == 0 || rcode == 3 {
+                        return Ok(resp);
+                    }
+                    last_err = anyhow::anyhow!(
+                        "proxy DNS rcode={rcode} from {upstream} via {}",
+                        node.name()
+                    );
+                }
                 Ok(Err(e)) => last_err = e,
                 Err(_) => last_err = anyhow::anyhow!("proxy DNS timeout via {}", node.name()),
             }
@@ -467,17 +506,45 @@ async fn handle_dns_query(
     let qname = parse_dns_qname(&query);
     let qtype = parse_dns_qtype(&query).unwrap_or(1);
     let cur_mode = ctx.routing_mode.load(Ordering::Relaxed);
+    let rules_snap = ctx.rules.load();
+    if let Some(ref host) = qname
+        && rules_snap.is_blocked(host)
+    {
+        if let Some(nx) = build_empty_dns_reply(&query, 3) {
+            let _ = send_transparent_reply(orig_dst, client, &nx);
+        }
+        debug!(qname = %host, "blocked DNS query (NXDOMAIN)");
+        return;
+    }
+    let pin_node = if cur_mode == MODE_RULE {
+        qname
+            .as_deref()
+            .and_then(|d| rules_snap.match_pin(d).map(str::to_string))
+    } else {
+        None
+    };
     let dm = qname
         .as_deref()
-        .map(|d| ctx.rules.load().match_domain(d))
+        .map(|d| rules_snap.match_domain(d))
         .unwrap_or(DomainMatch::Unmatched);
     let use_proxy = match cur_mode {
         MODE_DIRECT => false,
         MODE_GLOBAL => true,
-        _ => !matches!(dm, DomainMatch::Direct),
+        _ => pin_node.is_some() || !matches!(dm, DomainMatch::Direct),
     };
+    // Suppress AAAA answers for proxied domains so IPv4-only VPS nodes don't stall
+    // or reject connections with `cannot assign requested address` on IPv6 targets.
+    if use_proxy && qtype == 28 {
+        if let Some(empty) = build_empty_dns_reply(&query, 0) {
+            let _ = send_transparent_reply(orig_dst, client, &empty);
+        }
+        debug!(qname = qname.as_deref().unwrap_or("<unknown>"), "suppressed AAAA for proxied domain");
+        return;
+    }
 
-    let cache_key = qname.as_ref().map(|h| (h.clone(), qtype, use_proxy));
+    let cache_key = qname
+        .as_ref()
+        .map(|h| (h.clone(), qtype, use_proxy, pin_node.clone()));
     if let (Some(key), true) = (&cache_key, query.len() >= 2)
         && let Some(cached) = resp_cache.lock().await.get(key, &query[..2])
     {
@@ -487,7 +554,7 @@ async fn handle_dns_query(
 
     let resp = if use_proxy {
         if let Some(ref group) = ctx.node_group {
-            forward_dns_via_proxy(&query, group).await
+            forward_dns_via_proxy(&query, group, pin_node.as_deref()).await
         } else {
             forward_dns_direct(&query, orig_dst).await
         }
@@ -551,12 +618,28 @@ async fn handle_dns_query(
     }
 }
 
-fn select_hy2_node(ctx: &UdpRelayContext) -> Option<Arc<Hysteria2Outbound>> {
+fn select_hy2_node(ctx: &UdpRelayContext, pin_node: Option<&str>) -> Option<Arc<Hysteria2Outbound>> {
     if ctx.hy2_nodes.is_empty() {
         return None;
     }
     if let Some(ref group) = ctx.node_group {
-        // First priority: match the active TCP node's exact server IP/host so
+        // Pinned domain/CIDR node takes top priority (e.g. Meta -> SG).
+        if let Some(pin) = pin_node
+            && let Some(pinned) = group.find_by_name(pin)
+        {
+            if let Some(h) = ctx.hy2_nodes.iter().find(|h| h.name() == pinned.name()) {
+                return Some(Arc::clone(h));
+            }
+            if let Some(host) = pinned.server_host()
+                && let Some(h) = ctx
+                    .hy2_nodes
+                    .iter()
+                    .find(|h| h.server_host() == Some(host))
+            {
+                return Some(Arc::clone(h));
+            }
+        }
+        // Next priority: match the active TCP node's exact server IP/host so
         // TCP, DNS, and UDP/STUN/WebRTC always share the SAME exit IP & country.
         if let Some(active) = group.select_best() {
             if let Some(h) = ctx.hy2_nodes.iter().find(|h| h.name() == active.name()) {
@@ -621,8 +704,44 @@ pub fn spawn_udp_tproxy_relay_with_sockets(
                             continue;
                         }
 
+                        // Drop blocked UDP ports (e.g. WebRTC STUN 19302/3478/5349/10000/5350).
+                        if ctx.block_udp_ports.contains(&orig_dst.port()) {
+                            debug!(%orig_dst, "dropped UDP packet on blocked port");
+                            continue;
+                        }
+                        let cached_domain = ctx
+                            .dns_cache
+                            .lock()
+                            .await
+                            .lookup_domain(orig_dst.ip())
+                            .map(|(d, _)| d.to_string());
+                        let rules_snap = ctx.rules.load();
+                        if let Some(ref host) = cached_domain {
+                            if rules_snap.is_blocked(host) {
+                                debug!(%orig_dst, domain = %host, "dropped UDP packet for blocked domain");
+                                continue;
+                            }
+                            if orig_dst.port() == 443 && rules_snap.is_quic_blocked(host) {
+                                debug!(%orig_dst, domain = %host, "dropped QUIC UDP/443 packet");
+                                continue;
+                            }
+                        }
+                        let pin_node = if ctx.routing_mode.load(Ordering::Relaxed) == MODE_RULE {
+                            cached_domain
+                                .as_deref()
+                                .and_then(|d| rules_snap.match_pin(d).map(str::to_string))
+                                .or_else(|| {
+                                    ctx.policy
+                                        .load()
+                                        .match_cidr_pin(orig_dst.ip())
+                                        .map(str::to_string)
+                                })
+                        } else {
+                            None
+                        };
+
                         // Non-DNS UDP (QUIC, STUN/WebRTC, VoIP, games) via Hy2 datagrams.
-                        let Some(hy2) = select_hy2_node(&ctx) else {
+                        let Some(hy2) = select_hy2_node(&ctx, pin_node.as_deref()) else {
                             debug!(%orig_dst, "no Hysteria2 node available for UDP forward");
                             continue;
                         };
@@ -693,10 +812,15 @@ pub fn spawn_udp_tproxy_relay(
         v6,
         UdpRelayContext {
             rules: Arc::new(ArcSwap::from_pointee(DomainRules::default())),
+            policy: Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(
+                1,
+                &crate::config::PolicyConfig::default(),
+            ))),
+            block_udp_ports: Arc::new(HashSet::new()),
             node_group: None,
             hy2_nodes: vec![hy2],
             dns_cache: Arc::new(Mutex::new(AttributionCache::new(1))),
-            routing_mode: Arc::new(AtomicU8::new(crate::uds_ctl::MODE_RULE)),
+            routing_mode: Arc::new(AtomicU8::new(MODE_RULE)),
         },
     ))
 }

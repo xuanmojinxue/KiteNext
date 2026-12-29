@@ -75,6 +75,7 @@ pub struct PolicySnapshot {
     proxy_packages: HashSet<String>,
     background_block_packages: HashSet<String>,
     app_pins: HashMap<String, String>,
+    cidr_pins: Vec<(Cidr, String)>,
     direct_cidrs: Vec<Cidr>,
     foreground_uid: AtomicU32,
 }
@@ -86,6 +87,21 @@ impl PolicySnapshot {
             .iter()
             .filter_map(|s| Cidr::parse(s))
             .collect();
+        let mut cidr_pins = Vec::new();
+        for (path, node) in &cfg.cidr_pin_files {
+            let node_name = node.trim();
+            if node_name.is_empty() {
+                continue;
+            }
+            if let Ok(content) = std::fs::read_to_string(path) {
+                for line in content.lines() {
+                    let s = line.split('#').next().unwrap_or("").trim();
+                    if let Some(cidr) = Cidr::parse(s) {
+                        cidr_pins.push((cidr, node_name.to_string()));
+                    }
+                }
+            }
+        }
         Self {
             epoch,
             skip_uids: cfg.skip_uids.iter().copied().collect(),
@@ -97,9 +113,16 @@ impl PolicySnapshot {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
+            cidr_pins,
             direct_cidrs,
             foreground_uid: AtomicU32::new(u32::MAX),
         }
+    }
+
+    pub fn match_cidr_pin(&self, dst: IpAddr) -> Option<&str> {
+        self.cidr_pins
+            .iter()
+            .find_map(|(c, node)| c.contains(dst).then_some(node.as_str()))
     }
 
     #[allow(dead_code)]
@@ -165,6 +188,7 @@ impl PolicySnapshot {
             proxy_packages: self.proxy_packages.clone(),
             background_block_packages: self.background_block_packages.clone(),
             app_pins: pins,
+            cidr_pins: self.cidr_pins.clone(),
             direct_cidrs: self.direct_cidrs.clone(),
             foreground_uid: AtomicU32::new(self.foreground_uid.load(Ordering::Acquire)),
         }
