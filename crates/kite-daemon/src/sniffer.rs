@@ -141,4 +141,50 @@ mod tests {
         assert_eq!(sniff_tls_sni(&rec), Some("example.org"));
         assert_eq!(sniff_domain(&rec).as_deref(), Some("example.org"));
     }
+
+    #[test]
+    fn sniffs_large_post_quantum_client_hello_sni_past_1024_bytes() {
+        let sni = b"c.tile.openstreetmap.org";
+        let mut exts = Vec::new();
+        // Simulate a 1216-byte ML-KEM key_share extension placed before SNI.
+        exts.extend_from_slice(&0x0033u16.to_be_bytes());
+        exts.extend_from_slice(&1216u16.to_be_bytes());
+        exts.extend(std::iter::repeat_n(0x42u8, 1216));
+
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&((1 + 2 + sni.len()) as u16).to_be_bytes());
+        ext.push(0);
+        ext.extend_from_slice(&(sni.len() as u16).to_be_bytes());
+        ext.extend_from_slice(sni);
+        exts.extend_from_slice(&0x0000u16.to_be_bytes());
+        exts.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        exts.extend_from_slice(&ext);
+
+        let mut hello = Vec::new();
+        hello.extend_from_slice(&[0x03, 0x03]);
+        hello.extend_from_slice(&[0u8; 32]);
+        hello.push(32); // session_id len
+        hello.extend_from_slice(&[0xaa; 32]);
+        hello.extend_from_slice(&2u16.to_be_bytes());
+        hello.extend_from_slice(&[0x13, 0x01]);
+        hello.push(1);
+        hello.push(0);
+        hello.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        hello.extend_from_slice(&exts);
+
+        let mut hs = vec![0x01];
+        let hs_len = hello.len() as u32;
+        hs.push(((hs_len >> 16) & 0xff) as u8);
+        hs.push(((hs_len >> 8) & 0xff) as u8);
+        hs.push((hs_len & 0xff) as u8);
+        hs.extend_from_slice(&hello);
+
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+
+        assert!(rec.len() > 1024, "simulated PQ ClientHello must exceed 1 KiB");
+        assert_eq!(sniff_tls_sni(&rec[..1024]), None, "1 KiB peek truncates SNI");
+        assert_eq!(sniff_tls_sni(&rec), Some("c.tile.openstreetmap.org"));
+    }
 }

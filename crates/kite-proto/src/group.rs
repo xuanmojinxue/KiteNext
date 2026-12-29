@@ -76,8 +76,8 @@ impl NodeGroup {
         }
     }
 
-    /// Pick the pinned node (if set), otherwise the lowest-RTT healthy node,
-    /// falling back to the first node if no probe data exists yet.
+    /// Strictly return the manually pinned node (or the first configured node
+    /// if none is pinned yet). Never switches nodes automatically by RTT.
     pub fn select_best(&self) -> Option<Arc<dyn Outbound>> {
         if self.nodes.is_empty() {
             return None;
@@ -89,19 +89,7 @@ impl NodeGroup {
                 }
             }
         }
-        let Ok(map) = self.health.read() else {
-            return self.nodes.first().cloned();
-        };
-        let best = self
-            .nodes
-            .iter()
-            .filter_map(|n| {
-                let rtt = map.get(n.name())?.rtt?;
-                Some((rtt, n))
-            })
-            .min_by_key(|(rtt, _)| *rtt)
-            .map(|(_, n)| Arc::clone(n));
-        best.or_else(|| self.nodes.first().cloned())
+        self.nodes.first().cloned()
     }
 
     /// Reset all cached node sessions (e.g. on real uplink change).
@@ -109,6 +97,30 @@ impl NodeGroup {
         for node in &self.nodes {
             node.reset_session().await;
         }
+    }
+
+    /// Return all healthy nodes sorted fastest-first (plus unprobed fallbacks).
+    pub fn ordered_healthy(&self) -> Vec<Arc<dyn Outbound>> {
+        let pinned_name = self.pinned.read().ok().and_then(|s| s.clone());
+        let map = self.health.read().ok();
+        let mut out: Vec<(bool, Duration, Arc<dyn Outbound>)> = self
+            .nodes
+            .iter()
+            .filter_map(|n| {
+                let is_pinned = pinned_name.as_deref() == Some(n.name());
+                let rtt = match map.as_ref().and_then(|m| m.get(n.name())) {
+                    Some(h) => match h.rtt {
+                        Some(d) => d,
+                        None if !is_pinned => return None,
+                        None => Duration::MAX,
+                    },
+                    None => Duration::from_secs(60),
+                };
+                Some((!is_pinned, rtt, Arc::clone(n)))
+            })
+            .collect();
+        out.sort_by_key(|(not_pinned, rtt, _)| (*not_pinned, *rtt));
+        out.into_iter().map(|(_, _, n)| n).collect()
     }
 
     /// Concurrently probe all nodes against `target` with `timeout`, updating
@@ -187,7 +199,8 @@ mod tests {
 
         group.record_probe("slow", Some(Duration::from_millis(180)));
         group.record_probe("fast", Some(Duration::from_millis(45)));
-        assert_eq!(group.select_best().unwrap().name(), "fast");
+        // Automatic RTT switching is disabled: stays on first configured node until pinned.
+        assert_eq!(group.select_best().unwrap().name(), "slow");
 
         group.record_probe("fast", None);
         assert_eq!(group.select_best().unwrap().name(), "slow");

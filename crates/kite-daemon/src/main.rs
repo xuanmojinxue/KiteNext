@@ -9,6 +9,7 @@ mod rules;
 mod sniffer;
 mod sub;
 mod sub_sync;
+mod tcp_tproxy;
 mod uds_ctl;
 mod udp_relay;
 mod udp_tproxy;
@@ -47,9 +48,12 @@ enum Command {
         /// Optional TOML config file path.
         #[arg(long)]
         config: Option<PathBuf>,
-        /// Loopback TCP proxy port (0 = ephemeral).
-        #[arg(long, default_value_t = 12346)]
-        port: u16,
+        /// Loopback TCP proxy port (0 = ephemeral; overrides config when set).
+        #[arg(long)]
+        port: Option<u16>,
+        /// Backend override (`auto`, `tproxy`, or `redirect`).
+        #[arg(long)]
+        mode: Option<String>,
         /// UIDs to bypass directly (repeatable, e.g. `--skip-uid 10218`).
         #[arg(long = "skip-uid")]
         skip_uids: Vec<u32>,
@@ -164,6 +168,7 @@ async fn main() -> Result<()> {
             cgroup,
             config,
             port,
+            mode,
             skip_uids,
         } => {
             let mut cfg = match config {
@@ -175,12 +180,16 @@ async fn main() -> Result<()> {
                 .or(cfg.listen.cgroup.clone())
                 .or_else(probe::find_cgroup2_root)
                 .ok_or_else(|| anyhow::anyhow!("no cgroup2 root found"))?;
-            let listen_port = if port != 12346 { port } else { cfg.listen.tcp_port };
+            let listen_port = port.unwrap_or(cfg.listen.tcp_port);
+            let backend_mode = mode.or(cfg.listen.mode.clone());
+            let enable_udp_tproxy = cfg.listen.udp_tproxy.unwrap_or(true);
             ebpf_loader::run_m1_test(
                 &bpf,
                 &cg,
                 listen_port,
                 cfg.listen.udp_port,
+                enable_udp_tproxy,
+                backend_mode.as_deref(),
                 &cfg.policy,
                 &cfg.control,
                 &cfg.proxy,
@@ -212,6 +221,12 @@ async fn main() -> Result<()> {
                 })
             });
             ebpf_loader::detach_m1_hooks(&cg, force_name_match, derived.as_deref())?;
+            let mark_spec = format!(
+                "{:#x}/{:#x}",
+                kite_ebpf_abi::DEFAULT_TPROXY_MARK,
+                kite_ebpf_abi::DEFAULT_TPROXY_MARK
+            );
+            tcp_tproxy::cleanup_rules(&mark_spec, true);
         }
         Command::Packages { filter } => {
             let map = pkg_map::PackageMap::load_default();

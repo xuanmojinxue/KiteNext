@@ -14,12 +14,12 @@ use crate::rules::{DomainMatch, DomainRules};
 use crate::sniffer::sniff_domain;
 use crate::uds_ctl::{
     ABSTRACT_CTL_NAME, ConnRecord, CtlState, MODE_DIRECT, MODE_GLOBAL, MODE_RULE, RuntimeStats,
-    spawn_abstract_uds_server, spawn_uds_server,
+    SwitchEpoch, is_switch_triggered, spawn_abstract_uds_server, spawn_uds_server, wait_for_switch,
 };
 use kite_dns::AttributionCache;
 use kite_ebpf_abi::{
-    AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DirectEntry, KiteParams, SockMeta,
-    TcpHandoverKey,
+    AF_INET_VALUE, AF_INET6_VALUE, DEFAULT_BYPASS_MARK, DEFAULT_PENDING_TPROXY_MARK,
+    DEFAULT_TPROXY_MARK, DirectEntry, KiteParams, SockMeta, TcpHandoverKey, param_flags,
 };
 use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup, hysteria2::Hysteria2Outbound};
 use std::fs::File;
@@ -34,12 +34,14 @@ use std::task::{Context as TaskCtx, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 // Stable Linux UAPI constants.
 const BPF_CGROUP_SOCK_OPS: u32 = 3;
 const BPF_CGROUP_INET4_CONNECT: u32 = 10;
 const BPF_CGROUP_INET6_CONNECT: u32 = 11;
+const BPF_CGROUP_UDP4_SENDMSG: u32 = 14;
+const BPF_CGROUP_UDP6_SENDMSG: u32 = 15;
 const BPF_PROG_QUERY: libc::c_long = 16;
 const BPF_PROG_ATTACH: libc::c_long = 8;
 const BPF_PROG_DETACH: libc::c_long = 9;
@@ -144,7 +146,9 @@ fn prog_info_type_id_name(fd: &OwnedFd) -> Result<(u32, u32, String)> {
 fn is_kite_prog_identity_ok(prog_type: u32, name: &str, attach_type: u32) -> bool {
     match (name, attach_type) {
         ("kite_connect4", BPF_CGROUP_INET4_CONNECT)
-        | ("kite_connect6", BPF_CGROUP_INET6_CONNECT) => {
+        | ("kite_connect6", BPF_CGROUP_INET6_CONNECT)
+        | ("kite_sendmsg4", BPF_CGROUP_UDP4_SENDMSG)
+        | ("kite_sendmsg6", BPF_CGROUP_UDP6_SENDMSG) => {
             prog_type == BPF_PROG_TYPE_CGROUP_SOCK_ADDR
         }
         ("kite_sock_ops", BPF_CGROUP_SOCK_OPS) => prog_type == BPF_PROG_TYPE_SOCK_OPS,
@@ -256,6 +260,8 @@ pub fn detach_m1_hooks(cgroup_path: &str, force_name_match: bool, state_override
     let hooks = [
         ("connect4", BPF_CGROUP_INET4_CONNECT),
         ("connect6", BPF_CGROUP_INET6_CONNECT),
+        ("sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+        ("sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
         ("sock_ops", BPF_CGROUP_SOCK_OPS),
     ];
 
@@ -314,6 +320,8 @@ fn upgrade_legacy_cgroup_hooks(cgroup_file: &File) -> Result<()> {
     let hooks = [
         ("connect4", BPF_CGROUP_INET4_CONNECT),
         ("connect6", BPF_CGROUP_INET6_CONNECT),
+        ("sendmsg4", BPF_CGROUP_UDP4_SENDMSG),
+        ("sendmsg6", BPF_CGROUP_UDP6_SENDMSG),
         ("sock_ops", BPF_CGROUP_SOCK_OPS),
     ];
 
@@ -577,11 +585,66 @@ fn build_handover_key(peer: SocketAddr, proxy_port: u16) -> PodHandoverKey {
     })
 }
 
+const SNIFF_PEEK_BUF_LEN: usize = 4096;
+const SNIFF_PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(120);
+const SNIFF_PEEK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(5);
+
+/// Peek up to 4 KiB (within a bounded deadline) to extract TLS SNI or HTTP `Host`.
+///
+/// Chrome's post-quantum TLS ClientHello (`X25519MLKEM768`) regularly exceeds
+/// 1 KiB and may arrive split across TCP segments; keeping the buffer inside
+/// this helper also ensures the 4 KiB slice is dropped before relay starts.
+async fn peek_sniff_domain(inbound: &tokio::net::TcpStream) -> Option<String> {
+    let mut peek_buf = [0u8; SNIFF_PEEK_BUF_LEN];
+    let deadline = tokio::time::Instant::now() + SNIFF_PEEK_TIMEOUT;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let rem = deadline - now;
+        let n = match tokio::time::timeout(rem, inbound.peek(&mut peek_buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return None,
+        };
+        if let Some(domain) = sniff_domain(&peek_buf[..n]) {
+            return Some(domain);
+        }
+        // If we already hold a full buffer or a complete TLS record, retrying won't help.
+        if n >= peek_buf.len() {
+            return None;
+        }
+        if peek_buf[0] == 0x16 {
+            if n >= 5 {
+                let rec_len = u16::from_be_bytes([peek_buf[3], peek_buf[4]]) as usize;
+                if n >= 5 + rec_len {
+                    return None;
+                }
+            }
+        } else {
+            // Non-TLS: only wait briefly if it could still be an incomplete HTTP/1.x request.
+            let looks_http = peek_buf[..n].windows(5).any(|w| w == b"HTTP/")
+                || (n < 16 && peek_buf[..n].iter().all(|b| b.is_ascii_graphic() || *b == b' '));
+            if !looks_http || peek_buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                return None;
+            }
+        }
+        let sleep_for = SNIFF_PEEK_POLL_INTERVAL
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if sleep_for.is_zero() {
+            return None;
+        }
+        tokio::time::sleep(sleep_for).await;
+    }
+}
+
 pub async fn run_m1_test(
     bpf_path: &Path,
     cgroup_path: &str,
     listen_port: u16,
     udp_port: u16,
+    enable_udp_tproxy: bool,
+    backend_mode: Option<&str>,
     policy_cfg: &PolicyConfig,
     control_cfg: &ControlConfig,
     proxy_cfg: &ProxyConfig,
@@ -601,7 +664,7 @@ pub async fn run_m1_test(
         policy_cfg.direct_cn_defaults,
     )));
     let mut hy2_nodes: Vec<Arc<dyn Outbound>> = Vec::new();
-    let mut primary_hy2: Option<Arc<Hysteria2Outbound>> = None;
+    let mut hy2_concrete: Vec<Arc<Hysteria2Outbound>> = Vec::new();
     for (idx, h) in proxy_cfg
         .hysteria2
         .iter()
@@ -620,9 +683,7 @@ pub async fn run_m1_test(
             h.obfs_password.clone(),
             h.insecure,
         ));
-        if primary_hy2.is_none() {
-            primary_hy2 = Some(Arc::clone(&node));
-        }
+        hy2_concrete.push(Arc::clone(&node));
         hy2_nodes.push(node);
     }
     for (idx, v) in proxy_cfg.vless_reality_nodes.iter().enumerate() {
@@ -657,13 +718,32 @@ pub async fn run_m1_test(
         }
     }
     let node_group = (!hy2_nodes.is_empty()).then(|| Arc::new(NodeGroup::new("auto", hy2_nodes)));
-    let pkgs = Arc::new(PackageMap::load_default());
+    let pkgs = Arc::new(ArcSwap::from_pointee(PackageMap::load_default()));
+    let pkg_refresh_at = Arc::new(std::sync::atomic::AtomicU64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
     let policy = Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(1, policy_cfg)));
     let dns_cache = Arc::new(Mutex::new(AttributionCache::new(1)));
     let (net_bus, mut net_rx) = NetworkBus::new();
     let net_watcher = net_bus.spawn_netlink_watcher();
     let cache_for_net = Arc::clone(&dns_cache);
     let group_for_net = node_group.clone();
+    let selected_node_path = Path::new(&control_cfg.uds_path)
+        .parent()
+        .map(|d| d.join("selected_node.txt"))
+        .unwrap_or_else(|| std::path::PathBuf::from("/data/adb/kite-next/run/selected_node.txt"));
+    if let Some(ref g) = node_group {
+        if let Some(saved) = crate::uds_ctl::load_selected_node(&selected_node_path) {
+            if g.set_pinned(Some(saved.clone())) {
+                info!(node = %saved, "restored manually selected node from disk");
+            } else {
+                warn!(node = %saved, "saved selected node not found in config; keeping first node");
+            }
+        }
+    }
     let net_react = tokio::spawn(async move {
         while net_rx.changed().await.is_ok() {
             let ev = net_rx.borrow_and_update().clone();
@@ -673,56 +753,110 @@ pub async fn run_m1_test(
             }
             if let Some(ref g) = group_for_net {
                 g.drain_all().await;
-                let probe_target = TargetAddr::Domain("www.google.com".into(), 443);
-                let ranked = g.probe_all(probe_target, std::time::Duration::from_secs(5)).await;
-                if let Some((best, Some(rtt))) = ranked.first() {
-                    info!(node = %best, rtt_ms = rtt.as_millis() as u64, "re-selected fastest node after NetworkEpoch change");
-                }
             }
-            info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated DNS cache and drained node sessions");
+            info!(net_epoch = ev.epoch, "NetworkEpoch changed; invalidated DNS cache and drained node sessions (manual node preserved)");
         }
     });
-    // M5.3: Kick off one non-blocking startup probe so the fastest healthy node is picked immediately.
-    let startup_probe = node_group.clone().map(|g| {
-        tokio::spawn(async move {
-            let target = TargetAddr::Domain("www.google.com".into(), 443);
-            let ranked = g.probe_all(target, std::time::Duration::from_secs(5)).await;
-            if let Some((best, Some(rtt))) = ranked.first() {
-                info!(node = %best, rtt_ms = rtt.as_millis() as u64, "startup probe selected fastest healthy node");
-            }
-        })
-    });
+    let startup_probe: Option<tokio::task::JoinHandle<()>> = None;
     info!(
-        packages = pkgs.len(),
+        packages = pkgs.load().len(),
         skip_uids = ?skip_uids,
         "loaded PackageMap and PolicySnapshot (epoch=1)"
     );
-    let v4_listener = TcpListener::bind(("127.0.0.1", listen_port))
-        .await
-        .with_context(|| format!("bind 127.0.0.1:{listen_port}"))?;
-    let v6_listener = TcpListener::bind(("::1", listen_port))
-        .await
-        .ok();
-    let actual_port = v4_listener.local_addr()?.port();
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let (kmaj, kmin) = crate::probe::parse_kernel_version(release.trim());
+    let req_mode = backend_mode.unwrap_or("auto").trim().to_ascii_lowercase();
+    let tproxy_bpf_candidate = bpf_path
+        .parent()
+        .map(|d| d.join("kite-ebpf-tproxy"))
+        .filter(|p| p.exists());
+    let (use_tproxy, effective_bpf_path) = match req_mode.as_str() {
+        "redirect" => (false, bpf_path.to_path_buf()),
+        "tproxy" => {
+            if let Some(p) = tproxy_bpf_candidate {
+                (true, p)
+            } else {
+                bail!("--mode tproxy requires kite-ebpf-tproxy next to {}", bpf_path.display());
+            }
+        }
+        _ => {
+            if (kmaj, kmin) >= (5, 8)
+                && let Some(p) = tproxy_bpf_candidate
+            {
+                (true, p)
+            } else {
+                if (kmaj, kmin) >= (5, 8) {
+                    warn!("kite-ebpf-tproxy not found alongside {}; falling back to legacy redirect mode (getpeername will show loopback)", bpf_path.display());
+                }
+                (false, bpf_path.to_path_buf())
+            }
+        }
+    };
+
+    let (v4_listener, v6_listener, actual_port) = if use_tproxy {
+        crate::tcp_tproxy::bind_dual_stack_tproxy(listen_port)
+            .with_context(|| format!("bind transparent TPROXY listeners on port {listen_port}"))?
+    } else {
+        let v4 = TcpListener::bind(("127.0.0.1", listen_port))
+            .await
+            .with_context(|| format!("bind 127.0.0.1:{listen_port}"))?;
+        let v6 = TcpListener::bind(("::1", listen_port)).await.ok();
+        let p = v4.local_addr()?.port();
+        (v4, v6, p)
+    };
+    let udp_tproxy_sockets = if use_tproxy && enable_udp_tproxy {
+        match crate::udp_relay::bind_dual_stack_udp_tproxy(udp_port) {
+            Ok((uv4, uv6, up)) => Some((uv4, uv6, up)),
+            Err(e) => {
+                warn!(udp_port, error = %e, "transparent UDP/DNS TPROXY bind failed; continuing TCP-only");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let actual_udp_port = udp_tproxy_sockets.as_ref().map(|(_, _, p)| *p).unwrap_or(0);
+    let mut tproxy_guard = if use_tproxy {
+        Some(crate::tcp_tproxy::TproxyRouteGuard::install(
+            actual_port,
+            actual_udp_port,
+            DEFAULT_BYPASS_MARK,
+            DEFAULT_TPROXY_MARK,
+            DEFAULT_PENDING_TPROXY_MARK,
+            v6_listener.is_some(),
+        )?)
+    } else {
+        None
+    };
     info!(
         port = actual_port,
+        udp_port = actual_udp_port,
         v6 = v6_listener.is_some(),
-        "M1 TCP handover listeners bound"
+        mode = if use_tproxy { "tproxy" } else { "redirect" },
+        bpf = %effective_bpf_path.display(),
+        "TCP/UDP interception listeners bound"
     );
 
-    let bpf_bytes = std::fs::read(bpf_path)
-        .with_context(|| format!("read eBPF object {}", bpf_path.display()))?;
+    let bpf_bytes = std::fs::read(&effective_bpf_path)
+        .with_context(|| format!("read eBPF object {}", effective_bpf_path.display()))?;
     let mut ebpf = Ebpf::load(&bpf_bytes).context("load eBPF object into kernel")?;
 
     // Push runtime parameters (tgid = self for loop-free bypass).
+    let mut param_flag_bits = 0u32;
+    if use_tproxy {
+        param_flag_bits |= param_flags::TPROXY_TCP;
+        if actual_udp_port > 0 {
+            param_flag_bits |= param_flags::TPROXY_UDP;
+        }
+    }
     let params = PodParams(KiteParams {
         kite_pid: std::process::id(),
         tcp_proxy_port: actual_port,
-        udp_tproxy_port: udp_port,
+        udp_tproxy_port: actual_udp_port,
         bypass_mark: DEFAULT_BYPASS_MARK,
         enabled: 1,
         policy_epoch: 1,
-        _pad: 0,
+        flags: param_flag_bits,
     });
     if let Some(map) = ebpf.map_mut("PARAMS") {
         let mut arr: Array<_, PodParams> = Array::try_from(map)?;
@@ -735,7 +869,8 @@ pub async fn run_m1_test(
         .take_map("UID_POLICY")
         .and_then(|m| BpfHashMap::<MapData, u32, u32>::try_from(m).ok())
         .map(|mut uid_map| {
-            for (uid, flag) in policy.load().kernel_uid_policy_entries(&pkgs) {
+            let pkgs_snap = pkgs.load();
+            for (uid, flag) in policy.load().kernel_uid_policy_entries(&pkgs_snap) {
                 if uid_map.insert(&uid, &flag, 0).is_ok() {
                     info!(uid, flag, "seeded kernel UID_POLICY entry");
                 }
@@ -747,8 +882,6 @@ pub async fn run_m1_test(
         File::open(cgroup_path).with_context(|| format!("open cgroup2 {cgroup_path}"))?;
     upgrade_legacy_cgroup_hooks(&cgroup_file)?;
 
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    let (kmaj, kmin) = crate::probe::parse_kernel_version(release.trim());
     if (kmaj, kmin) < (5, 7) {
         warn!(
             kernel = release.trim(),
@@ -756,9 +889,16 @@ pub async fn run_m1_test(
         );
     }
 
-    // Attach connect4, connect6, sock_ops with AllowMultiple so we coexist
-    // cleanly with Android netd on both Linux 5.4 and 6.6.
-    let attach_mode = CgroupAttachMode::AllowMultiple;
+    // Attach connect4, connect6, sock_ops so we coexist cleanly with Android netd.
+    // On Linux >= 5.7, Aya uses `bpf_link_create`, where `flags` must be 0
+    // (`CgroupAttachMode::Single` — passing `BPF_F_ALLOW_MULTI` returns EINVAL on 6.6);
+    // the kernel bpf_link implementation itself supports multi-attach alongside netd.
+    // On Linux < 5.7, Aya falls back to legacy `BPF_PROG_ATTACH`, which needs `AllowMultiple`.
+    let attach_mode = if (kmaj, kmin) >= (5, 7) {
+        CgroupAttachMode::Single
+    } else {
+        CgroupAttachMode::AllowMultiple
+    };
     let c4: &mut CgroupSockAddr = ebpf
         .program_mut("kite_connect4")
         .context("missing kite_connect4")?
@@ -795,11 +935,41 @@ pub async fn run_m1_test(
     if let Ok(info) = so.info() {
         owned_prog_ids.push(("kite_sock_ops".into(), info.id()));
     }
+
+    let mut sm4_link = None;
+    let mut sm6_link = None;
+    let mut expected_progs = KITE_PROG_NAMES.len();
+    if actual_udp_port > 0 {
+        if let Some(p) = ebpf.program_mut("kite_sendmsg4") {
+            let sm4: &mut CgroupSockAddr = p.try_into()?;
+            sm4.load().context("load kite_sendmsg4")?;
+            let link = sm4
+                .attach(&cgroup_file, attach_mode)
+                .context("attach kite_sendmsg4")?;
+            if let Ok(info) = sm4.info() {
+                owned_prog_ids.push(("kite_sendmsg4".into(), info.id()));
+                expected_progs += 1;
+            }
+            sm4_link = Some(link);
+        }
+        if let Some(p) = ebpf.program_mut("kite_sendmsg6") {
+            let sm6: &mut CgroupSockAddr = p.try_into()?;
+            sm6.load().context("load kite_sendmsg6")?;
+            let link = sm6
+                .attach(&cgroup_file, attach_mode)
+                .context("attach kite_sendmsg6")?;
+            if let Ok(info) = sm6.info() {
+                owned_prog_ids.push(("kite_sendmsg6".into(), info.id()));
+                expected_progs += 1;
+            }
+            sm6_link = Some(link);
+        }
+    }
+
     let state_file = prog_state_path(Path::new(&control_cfg.uds_path));
-    if owned_prog_ids.len() != KITE_PROG_NAMES.len() {
+    if owned_prog_ids.len() < KITE_PROG_NAMES.len() || owned_prog_ids.len() != expected_progs {
         bail!(
-            "failed to query all {} KiteNext BPF program IDs (got {})",
-            KITE_PROG_NAMES.len(),
+            "failed to query all {expected_progs} KiteNext BPF program IDs (got {})",
             owned_prog_ids.len()
         );
     }
@@ -810,7 +980,8 @@ pub async fn run_m1_test(
         cgroup = cgroup_path,
         pid = std::process::id(),
         port = actual_port,
-        "M1 eBPF active (connect4 + connect6 + sock_ops); press Ctrl+C or send SIGTERM to detach cleanly"
+        udp_port = actual_udp_port,
+        "M1 eBPF active; press Ctrl+C or send SIGTERM to detach cleanly"
     );
 
     // Extract ORIG_DST_TCP map handle once so TCP accept hot path never locks Ebpf.
@@ -821,14 +992,28 @@ pub async fn run_m1_test(
         Arc::new(Mutex::new(BpfHashMap::try_from(raw_map)?))
     };
     let ebpf = Arc::new(Mutex::new(ebpf));
+    let routing_mode = Arc::new(std::sync::atomic::AtomicU8::new(MODE_RULE));
     let mut handles = Vec::new();
     handles.push(net_watcher);
     handles.push(net_react);
     if let Some(sp) = startup_probe {
         handles.push(sp);
     }
-    if udp_port > 0
-        && let Some(hy2) = primary_hy2
+    if let Some((uv4, uv6, _)) = udp_tproxy_sockets {
+        let udp_handles = crate::udp_relay::spawn_udp_tproxy_relay_with_sockets(
+            uv4,
+            uv6,
+            crate::udp_relay::UdpRelayContext {
+                rules: Arc::clone(&domain_rules),
+                node_group: node_group.clone(),
+                hy2_nodes: hy2_concrete.clone(),
+                dns_cache: Arc::clone(&dns_cache),
+                routing_mode: Arc::clone(&routing_mode),
+            },
+        );
+        handles.extend(udp_handles);
+    } else if udp_port > 0
+        && let Some(hy2) = hy2_concrete.first().cloned()
     {
         match crate::udp_relay::spawn_udp_tproxy_relay(udp_port, hy2) {
             Ok(udp_handles) => handles.extend(udp_handles),
@@ -836,11 +1021,12 @@ pub async fn run_m1_test(
         }
     }
     let uds_path = Path::new(&control_cfg.uds_path);
-    let routing_mode = Arc::new(std::sync::atomic::AtomicU8::new(MODE_RULE));
     let runtime_stats = Arc::new(RuntimeStats::default());
     let lan_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let hotspot_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let share_notify = Arc::new(tokio::sync::Notify::new());
+    let (switch_tx, _switch_rx) = tokio::sync::watch::channel(SwitchEpoch::default());
+    let switch_tx = Arc::new(switch_tx);
 
     let share_handles = crate::lan_proxy::spawn_share_listeners(crate::lan_proxy::ShareContext {
         rules: Arc::clone(&domain_rules),
@@ -850,6 +1036,7 @@ pub async fn run_m1_test(
         lan_enabled: Arc::clone(&lan_enabled),
         hotspot_enabled: Arc::clone(&hotspot_enabled),
         share_notify: Arc::clone(&share_notify),
+        switch_tx: Arc::clone(&switch_tx),
     })
     .await;
     handles.extend(share_handles);
@@ -862,45 +1049,69 @@ pub async fn run_m1_test(
         tcp_port: actual_port,
         allowed_uids: control_cfg.allowed_uids.iter().copied().collect(),
         node_group: node_group.clone(),
+        selected_node_path,
         mode: Arc::clone(&routing_mode),
         stats: Arc::clone(&runtime_stats),
         lan_enabled: Arc::clone(&lan_enabled),
         hotspot_enabled: Arc::clone(&hotspot_enabled),
         share_notify,
-        uid_policy_map,
+        switch_tx: Arc::clone(&switch_tx),
+        uid_policy_map: uid_policy_map.clone(),
     });
     match spawn_uds_server(uds_path, Arc::clone(&ctl_state)).await {
         Ok(h) => handles.push(h),
         Err(e) => warn!(path = %uds_path.display(), error = %e, "UDS control server disabled"),
     }
     #[cfg(target_os = "linux")]
-    match spawn_abstract_uds_server(ABSTRACT_CTL_NAME, ctl_state).await {
-        Ok(h) => handles.push(h),
-        Err(e) => warn!(name = ABSTRACT_CTL_NAME, error = %e, "abstract UDS control server disabled"),
+    {
+        let abs_name = control_cfg
+            .abstract_name
+            .as_deref()
+            .unwrap_or(ABSTRACT_CTL_NAME);
+        if !abs_name.is_empty() {
+            match spawn_abstract_uds_server(abs_name, ctl_state).await {
+                Ok(h) => handles.push(h),
+                Err(e) => warn!(name = abs_name, error = %e, "abstract UDS control server disabled"),
+            }
+        } else {
+            info!("abstract UDS control server disabled by config (reduced /proc/net/unix exposure)");
+        }
     }
     for listener in std::iter::once(v4_listener).chain(v6_listener) {
         let orig_dst_map = Arc::clone(&orig_dst_map);
         let pkgs = Arc::clone(&pkgs);
+        let pkg_refresh_at = Arc::clone(&pkg_refresh_at);
+        let uid_policy_map = uid_policy_map.clone();
         let policy = Arc::clone(&policy);
         let dns_cache = Arc::clone(&dns_cache);
         let node_group = node_group.clone();
         let domain_rules = Arc::clone(&domain_rules);
         let routing_mode = Arc::clone(&routing_mode);
         let runtime_stats = Arc::clone(&runtime_stats);
+        let switch_tx = Arc::clone(&switch_tx);
         handles.push(tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((mut inbound, peer)) => {
                         let orig_dst_map = Arc::clone(&orig_dst_map);
                         let pkgs = Arc::clone(&pkgs);
+                        let pkg_refresh_at = Arc::clone(&pkg_refresh_at);
+                        let uid_policy_map = uid_policy_map.clone();
                         let policy = Arc::clone(&policy);
                         let dns_cache = Arc::clone(&dns_cache);
                         let node_group = node_group.clone();
                         let domain_rules = Arc::clone(&domain_rules);
                         let routing_mode = Arc::clone(&routing_mode);
                         let runtime_stats = Arc::clone(&runtime_stats);
+                        let switch_tx = Arc::clone(&switch_tx);
                         tokio::spawn(async move {
-                            let key = build_handover_key(peer, actual_port);
+                            let local_dst = inbound.local_addr().ok();
+                            let key_port = if use_tproxy {
+                                local_dst.map(|a| a.port()).unwrap_or(actual_port)
+                            } else {
+                                actual_port
+                            };
+                            let key = build_handover_key(peer, key_port);
                             let mut meta = None;
                             for delay_us in [0u64, 50, 200, 500] {
                                 if delay_us > 0 {
@@ -914,32 +1125,67 @@ pub async fn run_m1_test(
                                 }
                             }
 
-                            let Some(meta) = meta else {
-                                warn!(%peer, "ORIG_DST_TCP miss (possible non-redirected loopback)");
-                                return;
+                            let (target, uid, cookie) = if use_tproxy {
+                                let Some(dst) = local_dst else {
+                                    warn!(%peer, "TPROXY accept missing local_addr()");
+                                    return;
+                                };
+                                // Drop direct loopback probes hitting the listener port directly.
+                                if dst.ip().is_loopback() && dst.port() == actual_port {
+                                    return;
+                                }
+                                match meta {
+                                    Some(m) => (dst, m.uid, m.sock_cookie),
+                                    None => {
+                                        debug!(%peer, %dst, "TPROXY ORIG_DST_TCP UID miss; continuing with real local_addr()");
+                                        (dst, u32::MAX, 0)
+                                    }
+                                }
+                            } else {
+                                let Some(m) = meta else {
+                                    warn!(%peer, "ORIG_DST_TCP miss (possible non-redirected loopback)");
+                                    return;
+                                };
+                                (meta_to_socket_addr(&m), m.uid, m.sock_cookie)
                             };
-                            let target = meta_to_socket_addr(&meta);
                             let snap = policy.load();
+                            let mut pkgs_snap = pkgs.load();
+                            if uid != u32::MAX && pkgs_snap.get(uid).is_none() {
+                                let now_s = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0);
+                                let prev_s = pkg_refresh_at.load(Ordering::Relaxed);
+                                if now_s.saturating_sub(prev_s) >= 3
+                                    && pkg_refresh_at
+                                        .compare_exchange(prev_s, now_s, Ordering::AcqRel, Ordering::Relaxed)
+                                        .is_ok()
+                                {
+                                    let fresh = PackageMap::load_default();
+                                    if let Some(ref map_handle) = uid_policy_map
+                                        && let Ok(mut umap) = map_handle.lock()
+                                    {
+                                        for (u, flag) in snap.kernel_uid_policy_entries(&fresh) {
+                                            let _ = umap.insert(&u, &flag, 0);
+                                        }
+                                    }
+                                    pkgs.store(Arc::new(fresh));
+                                    pkgs_snap = pkgs.load();
+                                    info!(packages = pkgs_snap.len(), trigger_uid = uid, "refreshed PackageMap on unknown UID");
+                                }
+                            }
                             let (pkg, decision) =
-                                snap.decide_with_packages(&pkgs, meta.uid, target.ip());
-                            let mut sniffed: Option<String> = None;
-                            if matches!(
+                                snap.decide_with_packages(&pkgs_snap, uid, target.ip());
+                            let sniffed = if matches!(
                                 decision,
                                 RouteDecision::SafeSlowPath
                                     | RouteDecision::Proxy
                                     | RouteDecision::PinnedNode(_)
                             ) {
-                                let mut peek_buf = [0u8; 1024];
-                                if let Ok(Ok(n)) = tokio::time::timeout(
-                                    std::time::Duration::from_millis(25),
-                                    inbound.peek(&mut peek_buf),
-                                )
-                                .await
-                                    && n > 0
-                                {
-                                    sniffed = sniff_domain(&peek_buf[..n]);
-                                }
-                            }
+                                peek_sniff_domain(&inbound).await
+                            } else {
+                                None
+                            };
                             let cached_domain = if sniffed.is_none() {
                                 dns_cache
                                     .lock()
@@ -970,13 +1216,13 @@ pub async fn run_m1_test(
                             info!(
                                 %peer,
                                 %target,
-                                uid = meta.uid,
+                                uid,
                                 pkg = pkg_str,
                                 domain = domain.as_deref().unwrap_or("<none>"),
                                 ?decision,
                                 ?domain_match,
                                 use_proxy,
-                                cookie = meta.sock_cookie,
+                                cookie,
                                 "TCP handover OK"
                             );
                             if decision == RouteDecision::BlockBackground {
@@ -986,6 +1232,10 @@ pub async fn run_m1_test(
                                 Some(host) => TargetAddr::Domain(host, target.port()),
                                 None => TargetAddr::Socket(target),
                             };
+                            let mut switch_rx = switch_tx.subscribe();
+                            let start_epoch = *switch_rx.borrow_and_update();
+                            let cancel_on_proxy =
+                                use_proxy && !matches!(decision, RouteDecision::PinnedNode(_));
                             let selected = if !use_proxy {
                                 None
                             } else if let RouteDecision::PinnedNode(ref pin_name) = decision {
@@ -1020,12 +1270,33 @@ pub async fn run_m1_test(
                             };
                             match result {
                                 Ok(outbound) => {
+                                    if is_switch_triggered(
+                                        start_epoch,
+                                        *switch_rx.borrow_and_update(),
+                                        cancel_on_proxy,
+                                    ) {
+                                        debug!(%target, "dropped newly dialed TCP relay due to node/mode switch");
+                                        return;
+                                    }
                                     runtime_stats.active_conns.fetch_add(1, Ordering::Relaxed);
                                     let mut counted = CountingStream {
                                         inner: outbound,
                                         stats: Arc::clone(&runtime_stats),
                                     };
-                                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut counted).await;
+                                    tokio::select! {
+                                        res = tokio::io::copy_bidirectional(&mut inbound, &mut counted) => {
+                                            if let Err(e) = res {
+                                                if e.kind() != io::ErrorKind::ConnectionReset
+                                                    && e.kind() != io::ErrorKind::BrokenPipe
+                                                {
+                                                    warn!(%target, error = %e, "TCP relay terminated with error");
+                                                }
+                                            }
+                                        }
+                                        _ = wait_for_switch(&mut switch_rx, start_epoch, cancel_on_proxy) => {
+                                            debug!(%target, "closed active TCP relay due to node/mode switch");
+                                        }
+                                    }
                                     runtime_stats.active_conns.fetch_sub(1, Ordering::Relaxed);
                                 }
                                 Err(e) => {
@@ -1073,6 +1344,11 @@ pub async fn run_m1_test(
     for h in handles {
         h.abort();
     }
+    if let Some(ref mut guard) = tproxy_guard {
+        guard.cleanup();
+    }
+    drop(sm6_link);
+    drop(sm4_link);
     drop(so_link);
     drop(c6_link);
     drop(c4_link);

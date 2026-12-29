@@ -172,6 +172,23 @@ impl RuntimeStats {
     }
 }
 
+fn save_selected_node(path: &Path, name: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, format!("{name}\n")).is_ok() {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+pub fn load_selected_node(path: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 pub fn is_peer_authorized(peer_uid: u32, allowed_uids: &HashSet<u32>) -> bool {
     let self_uid = unsafe { libc::geteuid() };
     peer_uid == 0 || peer_uid == self_uid || allowed_uids.contains(&peer_uid)
@@ -179,19 +196,51 @@ pub fn is_peer_authorized(peer_uid: u32, allowed_uids: &HashSet<u32>) -> bool {
 
 pub type UidPolicyMap = Arc<StdMutex<aya::maps::HashMap<aya::maps::MapData, u32, u32>>>;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchEpoch {
+    pub proxy_gen: u64,
+    pub mode_gen: u64,
+}
+
+pub fn is_switch_triggered(
+    initial: SwitchEpoch,
+    current: SwitchEpoch,
+    cancel_on_proxy: bool,
+) -> bool {
+    current.mode_gen != initial.mode_gen
+        || (cancel_on_proxy && current.proxy_gen != initial.proxy_gen)
+}
+
+pub async fn wait_for_switch(
+    rx: &mut tokio::sync::watch::Receiver<SwitchEpoch>,
+    initial: SwitchEpoch,
+    cancel_on_proxy: bool,
+) {
+    loop {
+        if is_switch_triggered(initial, *rx.borrow_and_update(), cancel_on_proxy) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 pub struct CtlState {
     pub policy: Arc<ArcSwap<PolicySnapshot>>,
     pub rules: Arc<ArcSwap<DomainRules>>,
-    pub pkgs: Arc<PackageMap>,
+    pub pkgs: Arc<ArcSwap<PackageMap>>,
     pub epoch: AtomicU32,
     pub tcp_port: u16,
     pub allowed_uids: HashSet<u32>,
     pub node_group: Option<Arc<NodeGroup>>,
+    pub selected_node_path: std::path::PathBuf,
     pub mode: Arc<AtomicU8>,
     pub stats: Arc<RuntimeStats>,
     pub lan_enabled: Arc<AtomicBool>,
     pub hotspot_enabled: Arc<AtomicBool>,
     pub share_notify: Arc<tokio::sync::Notify>,
+    pub switch_tx: Arc<tokio::sync::watch::Sender<SwitchEpoch>>,
     pub uid_policy_map: Option<UidPolicyMap>,
 }
 
@@ -204,7 +253,7 @@ fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
         error: None,
         pid: Some(std::process::id()),
         epoch: Some(epoch),
-        packages: Some(state.pkgs.len()),
+        packages: Some(state.pkgs.load().len()),
         tcp_port: Some(state.tcp_port),
         active_node,
         nodes,
@@ -220,7 +269,7 @@ fn status_resp(state: &CtlState, epoch: u32) -> CtlResponse {
     }
 }
 
-fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
+async fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
     match req {
         CtlRequest::Status => {
             let snap = state.policy.load();
@@ -240,17 +289,31 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 return CtlResponse::err("invalid mode (expected rule|global|direct)");
             };
             state.mode.store(m, Ordering::Relaxed);
-            info!(mode = mode_to_str(m), "updated routing mode via UDS");
+            state.switch_tx.send_modify(|ep| {
+                ep.mode_gen = ep.mode_gen.wrapping_add(1);
+            });
+            if let Some(ref group) = state.node_group {
+                group.drain_all().await;
+            }
+            info!(mode = mode_to_str(m), "updated routing mode via UDS; interrupted active relays and drained sessions");
             status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::SelectNode { name } => {
             let Some(ref group) = state.node_group else {
                 return CtlResponse::err("no node group configured");
             };
-            if !group.set_pinned(name.clone()) {
+            let Some(target) = name.filter(|s| !s.trim().is_empty()) else {
+                return CtlResponse::err("auto node selection is disabled; specify a node name");
+            };
+            if !group.set_pinned(Some(target.clone())) {
                 return CtlResponse::err("node not found");
             }
-            info!(selected = ?name, "updated active node via UDS");
+            save_selected_node(&state.selected_node_path, &target);
+            state.switch_tx.send_modify(|ep| {
+                ep.proxy_gen = ep.proxy_gen.wrapping_add(1);
+            });
+            group.drain_all().await;
+            info!(selected = %target, "locked active node via UDS (persisted); interrupted proxied relays and drained sessions");
             status_resp(state, state.policy.load().epoch)
         }
         CtlRequest::SetAppPin { pkg, node } => {
@@ -269,8 +332,9 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
             if let Some(ref map_mu) = state.uid_policy_map
                 && let Ok(mut uid_map) = map_mu.lock()
             {
-                for uid in state.pkgs.uids_for_package(&pkg) {
-                    match next_snap.kernel_uid_flag_for_uid(uid, &state.pkgs) {
+                let pkgs = state.pkgs.load();
+                for uid in pkgs.uids_for_package(&pkg) {
+                    match next_snap.kernel_uid_flag_for_uid(uid, &pkgs) {
                         Some(flag) => {
                             let _ = uid_map.insert(&uid, &flag, 0);
                         }
@@ -308,7 +372,8 @@ fn handle_request(state: &CtlState, req: CtlRequest) -> CtlResponse {
                 if let Some(ref map_mu) = state.uid_policy_map
                     && let Ok(mut uid_map) = map_mu.lock()
                 {
-                    for (uid, flag) in next_snap.kernel_uid_policy_entries(&state.pkgs) {
+                    let pkgs = state.pkgs.load();
+                    for (uid, flag) in next_snap.kernel_uid_policy_entries(&pkgs) {
                         let _ = uid_map.insert(&uid, &flag, 0);
                     }
                 }
@@ -437,7 +502,7 @@ async fn serve_connection(stream: UnixStream, state: &CtlState) -> Result<()> {
             continue;
         }
         let resp = match serde_json::from_str::<CtlRequest>(trimmed) {
-            Ok(req) => handle_request(state, req),
+            Ok(req) => handle_request(state, req).await,
             Err(e) => CtlResponse::err(format!("invalid request: {e}")),
         };
         let mut out = serde_json::to_vec(&resp)?;
@@ -504,16 +569,18 @@ mod tests {
                 &PolicyConfig::default(),
             ))),
             rules: Arc::new(ArcSwap::from_pointee(DomainRules::default())),
-            pkgs: Arc::new(PackageMap::default()),
+            pkgs: Arc::new(ArcSwap::from_pointee(PackageMap::default())),
             epoch: AtomicU32::new(1),
             tcp_port: 12346,
             allowed_uids: HashSet::new(),
             node_group: None,
+            selected_node_path: dir.join("selected_node.txt"),
             mode: Arc::new(AtomicU8::new(MODE_RULE)),
             stats: Arc::new(RuntimeStats::default()),
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
             share_notify: Arc::new(tokio::sync::Notify::new()),
+            switch_tx: Arc::new(tokio::sync::watch::channel(SwitchEpoch::default()).0),
             uid_policy_map: None,
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
@@ -560,26 +627,31 @@ mod tests {
         let n1: Arc<dyn kite_proto::Outbound> = Arc::new(kite_proto::DirectOutbound::default());
         let default_name = n1.name().to_string();
         let group = Arc::new(NodeGroup::new("auto", vec![n1]));
+        let (switch_tx, mut switch_rx) = tokio::sync::watch::channel(SwitchEpoch::default());
+        let switch_tx = Arc::new(switch_tx);
         let state = Arc::new(CtlState {
             policy: Arc::new(ArcSwap::from_pointee(PolicySnapshot::build(
                 1,
                 &PolicyConfig::default(),
             ))),
             rules: Arc::new(ArcSwap::from_pointee(DomainRules::default())),
-            pkgs: Arc::new(PackageMap::default()),
+            pkgs: Arc::new(ArcSwap::from_pointee(PackageMap::default())),
             epoch: AtomicU32::new(1),
             tcp_port: 12346,
             allowed_uids: HashSet::new(),
             node_group: Some(Arc::clone(&group)),
+            selected_node_path: dir.join("selected_node.txt"),
             mode: Arc::new(AtomicU8::new(MODE_RULE)),
             stats: Arc::new(RuntimeStats::default()),
             lan_enabled: Arc::new(AtomicBool::new(false)),
             hotspot_enabled: Arc::new(AtomicBool::new(false)),
             share_notify: Arc::new(tokio::sync::Notify::new()),
+            switch_tx,
             uid_policy_map: None,
         });
         let handle = spawn_uds_server(&sock, Arc::clone(&state)).await.unwrap();
 
+        let initial_epoch = *switch_rx.borrow_and_update();
         let status = send_command(&sock, r#"{"cmd":"status"}"#).await.unwrap();
         assert_eq!(status.active_node.as_deref(), Some(default_name.as_str()));
         assert_eq!(status.nodes, Some(vec![default_name.clone()]));
@@ -592,6 +664,18 @@ mod tests {
         .unwrap();
         assert!(ok.ok);
         assert_eq!(ok.active_node.as_deref(), Some(default_name.as_str()));
+        let after_select = *switch_rx.borrow_and_update();
+        assert_eq!(after_select.proxy_gen, initial_epoch.proxy_gen + 1);
+        assert!(is_switch_triggered(initial_epoch, after_select, true));
+        assert!(!is_switch_triggered(initial_epoch, after_select, false));
+
+        let mode_ok = send_command(&sock, r#"{"cmd":"set_mode","mode":"global"}"#)
+            .await
+            .unwrap();
+        assert!(mode_ok.ok);
+        let after_mode = *switch_rx.borrow_and_update();
+        assert_eq!(after_mode.mode_gen, after_select.mode_gen + 1);
+        assert!(is_switch_triggered(after_select, after_mode, false));
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&dir);

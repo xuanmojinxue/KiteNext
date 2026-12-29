@@ -4,6 +4,7 @@
 //! no `libclang`). Protocol implementations (VLESS/Reality, Hysteria2, Trojan)
 //! and optional `utls-boring` fingerprints plug into [`Outbound`].
 
+pub mod dns;
 pub mod group;
 pub mod hysteria2;
 pub mod reality;
@@ -17,6 +18,30 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
+
+/// Default routing mark applied to KiteNext's own outbound sockets so eBPF
+/// skips re-intercepting them (matches `kite_ebpf_abi::DEFAULT_BYPASS_MARK`).
+pub const DEFAULT_BYPASS_MARK: u32 = 0x1000_0000;
+
+/// Best-effort `setsockopt(SOL_SOCKET, SO_MARK, DEFAULT_BYPASS_MARK)` so proxy
+/// and direct outbound sockets are unconditionally exempted from eBPF TPROXY
+/// interception (even if the daemon is running alongside other root processes).
+#[cfg(target_os = "linux")]
+pub fn set_bypass_mark(fd: std::os::unix::io::RawFd) {
+    let mark: libc::c_uint = DEFAULT_BYPASS_MARK;
+    let _ = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_MARK,
+            (&mark as *const libc::c_uint).cast(),
+            std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+        )
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn set_bypass_mark(_fd: i32) {}
 
 /// Boxed bidirectional async byte stream.
 pub trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -43,6 +68,11 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// Unified TCP outbound contract.
 pub trait Outbound: Send + Sync {
     fn name(&self) -> &str;
+    /// Optional server host/IP string for matching paired TCP/UDP transports
+    /// on the same exit server (e.g. VLESS-Reality + Hysteria2 on one VPS).
+    fn server_host(&self) -> Option<&str> {
+        None
+    }
     fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>>;
     /// Drop cached transport sessions (e.g. when `NetworkEpoch` changes).
     fn reset_session(&self) -> BoxFuture<'_, ()> {
@@ -81,9 +111,12 @@ impl Outbound for DirectOutbound {
                             .with_context(|| format!("no address for {host}:{port}"))?;
                         dial_tcp_with_device(resolved, Some(iface.as_str())).await?
                     } else {
-                        TcpStream::connect((host.as_str(), port))
+                        let resolved = tokio::net::lookup_host((host.as_str(), port))
                             .await
-                            .with_context(|| format!("connect {host}:{port}"))?
+                            .with_context(|| format!("resolve {host}:{port}"))?
+                            .next()
+                            .with_context(|| format!("no address for {host}:{port}"))?;
+                        dial_tcp_with_device(resolved, None).await?
                     }
                 }
             };
@@ -102,6 +135,11 @@ async fn dial_tcp_with_device(addr: SocketAddr, device: Option<&str>) -> Result<
     if let Some(dev) = device {
         sock.bind_device(Some(dev.as_bytes()))
             .with_context(|| format!("SO_BINDTODEVICE({dev})"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        set_bypass_mark(sock.as_raw_fd());
     }
     sock.connect(addr)
         .await

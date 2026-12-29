@@ -3,6 +3,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 TOOLCHAIN="${KITE_TOOLCHAIN:-}"
+if [ -z "$TOOLCHAIN" ] && [ -x "$ROOT/toolchain/aarch64-linux-musl-gcc" ]; then
+    TOOLCHAIN="$ROOT/toolchain"
+fi
 
 if [ -z "${IN_KITENEXT_NIX_SHELL:-}" ] && ! command -v zig >/dev/null 2>&1; then
     export IN_KITENEXT_NIX_SHELL=1

@@ -19,6 +19,26 @@ pub const AF_INET6_VALUE: u16 = 10;
 /// skips re-intercepting them (paired with `tgid == kite_pid` bypass).
 pub const DEFAULT_BYPASS_MARK: u32 = 0x1000_0000;
 
+/// Default routing mark applied in `tproxy-mark` mode by `mangle OUTPUT`
+/// (after `tcp_v4_connect` selects the real source IP) to reroute App TCP
+/// packets via `ip rule fwmark` -> `lo` -> `mangle PREROUTING -j TPROXY`
+/// WITHOUT rewriting `user_ip4`/`user_port`.
+/// Sits in bit 29, clear of Android netd low 20 bits and `bw_mangle` (`0x100000`).
+pub const DEFAULT_TPROXY_MARK: u32 = 0x2000_0000;
+
+/// Pending mark set during `cgroup/connect4` / `connect6` in `tproxy-mark`
+/// mode so the kernel still picks the real egress interface source IP first;
+/// `mangle OUTPUT` then ORs in [`DEFAULT_TPROXY_MARK`] to trigger reroute.
+pub const DEFAULT_PENDING_TPROXY_MARK: u32 = 0x4000_0000;
+
+/// `KiteParams.flags` bitflags.
+pub mod param_flags {
+    /// Use mark-only transparent TPROXY mode (never rewrite destination IP/port).
+    pub const TPROXY_TCP: u32 = 1 << 0;
+    /// Also mark non-direct UDP (`connect4/6` + `sendmsg4/6`) for TPROXY relay.
+    pub const TPROXY_UDP: u32 = 1 << 1;
+}
+
 /// `UID_POLICY_MAP` bitflags. Checked BEFORE `DirectMap` so per-App overrides
 /// (Pin / force-proxy / dual-WAN / background block) never leak into direct.
 pub mod uid_policy {
@@ -57,7 +77,8 @@ pub struct KiteParams {
     /// Monotonic policy generation incremented on reload / pin / dual-WAN edits.
     /// Dynamic direct entries with an older epoch MUST NOT match.
     pub policy_epoch: u32,
-    pub _pad: u32,
+    /// See [`param_flags`].
+    pub flags: u32,
 }
 
 /// Private per-socket metadata stored in `BPF_MAP_TYPE_SK_STORAGE` on the

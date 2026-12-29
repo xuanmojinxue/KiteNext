@@ -8,7 +8,7 @@ use bytes::Bytes;
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{
     AsyncUdpSocket, ClientConfig as QuinnClientConfig, Connection, Endpoint, EndpointConfig,
-    TokioRuntime, UdpPoller, crypto::rustls::QuicClientConfig,
+    TokioRuntime, TransportConfig, UdpPoller, crypto::rustls::QuicClientConfig,
 };
 use rand::RngCore;
 use std::fmt;
@@ -17,6 +17,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_rustls::rustls::client::danger::{
@@ -30,6 +31,10 @@ type Blake2b256 = Blake2b<U32>;
 pub const HY2_TCP_FRAME_TYPE: u64 = 0x401;
 pub const HY2_AUTH_STATUS: u16 = 233;
 pub const SALAMANDER_SALT_LEN: usize = 8;
+const HY2_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const HY2_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+const HY2_KEEP_ALIVE: Duration = Duration::from_secs(10);
+const HY2_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Salamander obfuscator: `salt[8] || (payload[i] ^ blake2b_256(key || salt)[i % 32])`.
 #[derive(Clone)]
@@ -413,19 +418,34 @@ impl Hysteria2Outbound {
         }
     }
 
-    async fn get_or_connect(&self) -> Result<Connection> {
+    async fn evict_connection(&self, dead: &Connection, reason: &[u8]) {
+        let mut guard = self.conn.lock().await;
+        if let Some((_, ref current, _)) = *guard
+            && current.stable_id() == dead.stable_id()
+            && let Some((_, old, _)) = guard.take()
+        {
+            old.close(0u32.into(), reason);
+        }
+    }
+
+    async fn get_or_connect(&self) -> Result<(Connection, bool)> {
         let mut guard = self.conn.lock().await;
         if let Some((_, ref c, _)) = *guard
             && c.close_reason().is_none()
         {
-            return Ok(c.clone());
+            return Ok((c.clone(), true));
+        }
+        if let Some((_, old, _)) = guard.take() {
+            old.close(0u32.into(), b"replacing closed session");
         }
 
-        let resolved = tokio::net::lookup_host((self.server_host.as_str(), self.server_port))
-            .await
-            .with_context(|| format!("resolve Hy2 server {}:{}", self.server_host, self.server_port))?
-            .next()
-            .with_context(|| format!("no address for Hy2 server {}", self.server_host))?;
+        let resolved = tokio::time::timeout(
+            HY2_CONNECT_TIMEOUT,
+            crate::dns::resolve_host(&self.server_host, self.server_port),
+        )
+        .await
+        .with_context(|| format!("resolve Hy2 server {}:{} timed out", self.server_host, self.server_port))?
+        .with_context(|| format!("resolve Hy2 server {}:{}", self.server_host, self.server_port))?;
 
         let bind_addr: SocketAddr = if resolved.is_ipv6() {
             "[::]:0".parse().unwrap()
@@ -433,6 +453,11 @@ impl Hysteria2Outbound {
             "0.0.0.0:0".parse().unwrap()
         };
         let udp = tokio::net::UdpSocket::bind(bind_addr).await?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            crate::set_bypass_mark(udp.as_raw_fd());
+        }
         let wrapped = Arc::new(ObfsUdpSocket {
             inner: Arc::new(udp),
             salamander: self.obfs_password.as_deref().map(Salamander::new),
@@ -457,67 +482,114 @@ impl Hysteria2Outbound {
 
         let quic_tls = QuicClientConfig::try_from(tls_cfg)
             .context("build quinn rustls config")?;
+        let mut transport = TransportConfig::default();
+        transport.keep_alive_interval(Some(HY2_KEEP_ALIVE));
+        if let Ok(idle) = HY2_IDLE_TIMEOUT.try_into() {
+            transport.max_idle_timeout(Some(idle));
+        }
+        let mut client_cfg = QuinnClientConfig::new(Arc::new(quic_tls));
+        client_cfg.transport_config(Arc::new(transport));
+
         let mut endpoint = Endpoint::new_with_abstract_socket(
             EndpointConfig::default(),
             None,
             wrapped,
             Arc::new(TokioRuntime),
         )?;
-        endpoint.set_default_client_config(QuinnClientConfig::new(Arc::new(quic_tls)));
+        endpoint.set_default_client_config(client_cfg);
 
-        let conn = endpoint
-            .connect(resolved, &self.sni)
-            .context("start QUIC connect")?
-            .await
-            .context("QUIC handshake failed")?;
+        let conn = tokio::time::timeout(
+            HY2_CONNECT_TIMEOUT,
+            endpoint
+                .connect(resolved, &self.sni)
+                .context("start QUIC connect")?,
+        )
+        .await
+        .with_context(|| format!("QUIC handshake to {}:{} timed out", self.server_host, self.server_port))?
+        .context("QUIC handshake failed")?;
 
         // Authenticate over HTTP/3: POST https://hysteria/auth -> expects status 233.
-        let h3_conn = h3_quinn::Connection::new(conn.clone());
-        let (mut driver, mut send_req) = h3::client::new(h3_conn)
-            .await
-            .context("init H3 client")?;
-        tokio::spawn(async move {
-            let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
-        });
-        let req = http::Request::builder()
-            .method("POST")
-            .uri("https://hysteria/auth")
-            .header("Hysteria-Auth", self.password.as_str())
-            .header("Hysteria-CC-RX", "0")
-            .header("Hysteria-Padding", "kitenext")
-            .body(())
-            .context("build Hy2 auth request")?;
-        let mut stream = send_req.send_request(req).await.context("send Hy2 auth")?;
-        stream.finish().await.context("finish Hy2 auth body")?;
-        let resp = stream.recv_response().await.context("recv Hy2 auth resp")?;
-        anyhow::ensure!(
-            resp.status().as_u16() == HY2_AUTH_STATUS,
-            "Hy2 auth failed with HTTP status {}",
-            resp.status()
-        );
-        // Drain optional body bytes cleanly.
-        let _: Option<Bytes> = stream.recv_data().await.ok().flatten().map(|_| Bytes::new());
+        let auth_res: Result<_> = tokio::time::timeout(HY2_CONNECT_TIMEOUT, async {
+            let h3_conn = h3_quinn::Connection::new(conn.clone());
+            let (mut driver, mut send_req) = h3::client::new(h3_conn)
+                .await
+                .context("init H3 client")?;
+            tokio::spawn(async move {
+                let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+            });
+            let req = http::Request::builder()
+                .method("POST")
+                .uri("https://hysteria/auth")
+                .header("Hysteria-Auth", self.password.as_str())
+                .header("Hysteria-CC-RX", "0")
+                .header("Hysteria-Padding", "kitenext")
+                .body(())
+                .context("build Hy2 auth request")?;
+            let mut stream = send_req.send_request(req).await.context("send Hy2 auth")?;
+            stream.finish().await.context("finish Hy2 auth body")?;
+            let resp = stream.recv_response().await.context("recv Hy2 auth resp")?;
+            anyhow::ensure!(
+                resp.status().as_u16() == HY2_AUTH_STATUS,
+                "Hy2 auth failed with HTTP status {}",
+                resp.status()
+            );
+            // Drain optional body bytes cleanly.
+            let _: Option<Bytes> = stream.recv_data().await.ok().flatten().map(|_| Bytes::new());
+            Ok(send_req)
+        })
+        .await
+        .context("Hy2 H3 auth timed out")?;
+        let send_req = match auth_res {
+            Ok(s) => s,
+            Err(e) => {
+                conn.close(0u32.into(), b"auth failed");
+                return Err(e);
+            }
+        };
 
         *guard = Some((endpoint, conn.clone(), send_req));
-        Ok(conn)
+        Ok((conn, false))
+    }
+
+    async fn open_tcp_stream(conn: &Connection, target: &TargetAddr) -> Result<QuicBiStream> {
+        let req = encode_tcp_request(target);
+        tokio::time::timeout(HY2_STREAM_TIMEOUT, async {
+            let (send, recv) = conn.open_bi().await.context("open Hy2 TCP bi-stream")?;
+            let mut bi = QuicBiStream { send, recv };
+            tokio::io::AsyncWriteExt::write_all(&mut bi, &req)
+                .await
+                .context("write Hy2 TCP request")?;
+            tokio::io::AsyncWriteExt::flush(&mut bi)
+                .await
+                .context("flush Hy2 TCP request")?;
+            read_tcp_response(&mut bi).await?;
+            Ok(bi)
+        })
+        .await
+        .with_context(|| format!("Hy2 TCP stream to {target} timed out"))?
     }
 
     /// Send a single Hysteria2 UDP datagram over the active QUIC session.
     pub async fn send_udp(&self, msg: &Hy2UdpMessage) -> Result<()> {
-        let conn = self.get_or_connect().await?;
+        let (conn, _) = self.get_or_connect().await?;
         let raw = encode_udp_message(msg);
-        conn.send_datagram(Bytes::from(raw))
-            .context("send Hy2 QUIC datagram")?;
+        if let Err(e) = conn.send_datagram(Bytes::from(raw)) {
+            self.evict_connection(&conn, b"udp send failed").await;
+            return Err(e).context("send Hy2 QUIC datagram");
+        }
         Ok(())
     }
 
     /// Receive one Hysteria2 UDP datagram from the active QUIC session.
     pub async fn recv_udp(&self) -> Result<Hy2UdpMessage> {
-        let conn = self.get_or_connect().await?;
-        let raw = conn
-            .read_datagram()
-            .await
-            .context("read Hy2 QUIC datagram")?;
+        let (conn, _) = self.get_or_connect().await?;
+        let raw = match conn.read_datagram().await {
+            Ok(raw) => raw,
+            Err(e) => {
+                self.evict_connection(&conn, b"udp recv failed").await;
+                return Err(e).context("read Hy2 QUIC datagram");
+            }
+        };
         decode_udp_message(&raw).context("malformed Hy2 UDP datagram")
     }
 }
@@ -525,6 +597,10 @@ impl Hysteria2Outbound {
 impl Outbound for Hysteria2Outbound {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn server_host(&self) -> Option<&str> {
+        Some(&self.server_host)
     }
 
     fn reset_session(&self) -> BoxFuture<'_, ()> {
@@ -538,18 +614,32 @@ impl Outbound for Hysteria2Outbound {
 
     fn connect_tcp(&self, target: TargetAddr) -> BoxFuture<'_, Result<Box<dyn AsyncStream>>> {
         Box::pin(async move {
-            let conn = self.get_or_connect().await?;
-            let (send, recv) = conn.open_bi().await.context("open Hy2 TCP bi-stream")?;
-            let mut bi = QuicBiStream { send, recv };
-            let req = encode_tcp_request(&target);
-            tokio::io::AsyncWriteExt::write_all(&mut bi, &req)
-                .await
-                .context("write Hy2 TCP request")?;
-            tokio::io::AsyncWriteExt::flush(&mut bi)
-                .await
-                .context("flush Hy2 TCP request")?;
-            read_tcp_response(&mut bi).await?;
-            Ok(Box::new(bi) as Box<dyn AsyncStream>)
+            let (conn, reused) = self.get_or_connect().await?;
+            match Self::open_tcp_stream(&conn, &target).await {
+                Ok(bi) => Ok(Box::new(bi) as Box<dyn AsyncStream>),
+                Err(first_err) => {
+                    // Only evict and retry once on a stale cached connection;
+                    // a remote target rejection (status != 0) means the tunnel itself is healthy.
+                    let is_remote_reject = first_err.to_string().contains("Hy2 TCP rejected");
+                    if is_remote_reject {
+                        return Err(first_err);
+                    }
+                    self.evict_connection(&conn, b"stale session").await;
+                    if !reused {
+                        return Err(first_err);
+                    }
+                    let (fresh_conn, _) = self.get_or_connect().await?;
+                    match Self::open_tcp_stream(&fresh_conn, &target).await {
+                        Ok(bi) => Ok(Box::new(bi) as Box<dyn AsyncStream>),
+                        Err(e) => {
+                            if !e.to_string().contains("Hy2 TCP rejected") {
+                                self.evict_connection(&fresh_conn, b"stale retry").await;
+                            }
+                            Err(e)
+                        }
+                    }
+                }
+            }
         })
     }
 }

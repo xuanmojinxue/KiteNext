@@ -21,6 +21,8 @@ use ring::hmac::{self, Algorithm as HmacAlg};
 use ring::rand::{SecureRandom, SystemRandom};
 use std::io;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context as TaskCtx, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
@@ -399,6 +401,7 @@ pub struct RealityTlsStream {
     rx_plain_pos: usize,
     tx_wire: Vec<u8>,
     tx_wire_pos: usize,
+    rx_direct: Arc<AtomicBool>,
     eof: bool,
 }
 
@@ -587,8 +590,15 @@ impl RealityTlsStream {
             rx_plain_pos: 0,
             tx_wire: Vec::new(),
             tx_wire_pos: 0,
+            rx_direct: Arc::new(AtomicBool::new(false)),
             eof: false,
         })
+    }
+
+    /// Returns a shared flag that switches incoming reads from outer TLS 1.3
+    /// decryption to raw TCP passthrough (used by Vision `CommandPaddingDirect`).
+    pub fn rx_direct_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.rx_direct)
     }
 }
 
@@ -608,6 +618,23 @@ impl AsyncRead for RealityTlsStream {
             }
             if this.eof {
                 return Poll::Ready(Ok(()));
+            }
+            if this.rx_direct.load(Ordering::Acquire) {
+                if this.rx_hdr_pos > 0 {
+                    let n = this.rx_hdr_pos.min(buf.remaining());
+                    buf.put_slice(&this.rx_hdr[..n]);
+                    this.rx_hdr.copy_within(n..this.rx_hdr_pos, 0);
+                    this.rx_hdr_pos -= n;
+                    return Poll::Ready(Ok(()));
+                }
+                if this.rx_body_pos > 0 {
+                    let n = this.rx_body_pos.min(buf.remaining());
+                    buf.put_slice(&this.rx_body[..n]);
+                    this.rx_body.drain(..n);
+                    this.rx_body_pos -= n;
+                    return Poll::Ready(Ok(()));
+                }
+                return Pin::new(&mut this.tcp).poll_read(cx, buf);
             }
             while this.rx_hdr_pos < 5 {
                 let mut rbuf = ReadBuf::new(&mut this.rx_hdr[this.rx_hdr_pos..]);
@@ -832,6 +859,10 @@ impl crate::Outbound for VlessRealityOutbound {
         &self.name
     }
 
+    fn server_host(&self) -> Option<&str> {
+        Some(&self.server)
+    }
+
     fn connect_tcp(
         &self,
         target: crate::TargetAddr,
@@ -841,9 +872,22 @@ impl crate::Outbound for VlessRealityOutbound {
         let uuid = self.uuid;
         let params = self.params.clone();
         Box::pin(async move {
+            let resolved = crate::dns::resolve_host(&server, port)
+                .await
+                .with_context(|| format!("resolve VLESS Reality {server}:{port}"))?;
+            let sock = if resolved.is_ipv6() {
+                tokio::net::TcpSocket::new_v6()?
+            } else {
+                tokio::net::TcpSocket::new_v4()?
+            };
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                crate::set_bypass_mark(sock.as_raw_fd());
+            }
             let tcp = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
-                TcpStream::connect((server.as_str(), port)),
+                sock.connect(resolved),
             )
             .await
             .with_context(|| format!("connect VLESS Reality {server}:{port} timed out"))?
@@ -857,13 +901,18 @@ impl crate::Outbound for VlessRealityOutbound {
             let hdr = encode_vless_reality_header(&uuid, &target, params.flow.as_deref())?;
             tls.write_all(&hdr).await.context("send VLESS Reality header")?;
             tls.flush().await.context("flush VLESS Reality header")?;
+            let rx_direct_flag = tls.rx_direct_flag();
             let vless = crate::vless::VlessStream::new(tls);
             let use_vision = params
                 .flow
                 .as_deref()
                 .is_some_and(|f| f.starts_with("xtls-rprx-vision"));
             if use_vision {
-                Ok(Box::new(VisionStream::new(vless, uuid)) as Box<dyn crate::AsyncStream>)
+                Ok(Box::new(VisionStream::new_with_rx_direct(
+                    vless,
+                    uuid,
+                    rx_direct_flag,
+                )) as Box<dyn crate::AsyncStream>)
             } else {
                 Ok(Box::new(vless) as Box<dyn crate::AsyncStream>)
             }
@@ -887,7 +936,9 @@ pub struct VisionStream<S> {
     rx_plain_pos: usize,
     rx_content_left: usize,
     rx_pad_left: usize,
-    rx_expect_direct_after: bool,
+    rx_expect_end_after: bool,
+    rx_expect_raw_after: bool,
+    rx_direct_flag: Option<Arc<AtomicBool>>,
     tx_buf: Vec<u8>,
     tx_pos: usize,
 }
@@ -905,9 +956,30 @@ impl<S> VisionStream<S> {
             rx_plain_pos: 0,
             rx_content_left: 0,
             rx_pad_left: 0,
-            rx_expect_direct_after: false,
+            rx_expect_end_after: false,
+            rx_expect_raw_after: false,
+            rx_direct_flag: None,
             tx_buf: Vec::new(),
             tx_pos: 0,
+        }
+    }
+
+    pub fn new_with_rx_direct(inner: S, uuid: [u8; 16], rx_direct_flag: Arc<AtomicBool>) -> Self {
+        let mut s = Self::new(inner, uuid);
+        s.rx_direct_flag = Some(rx_direct_flag);
+        s
+    }
+
+    fn finish_pending_vision_transition(&mut self) {
+        if self.rx_expect_end_after || self.rx_expect_raw_after {
+            self.rx_direct = true;
+            if self.rx_expect_raw_after
+                && let Some(ref flag) = self.rx_direct_flag
+            {
+                flag.store(true, Ordering::Release);
+            }
+            self.rx_expect_end_after = false;
+            self.rx_expect_raw_after = false;
         }
     }
 }
@@ -944,8 +1016,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                     this.rx_plain_pos = 0;
                     this.rx_raw.drain(..n);
                     this.rx_content_left -= n;
-                    if this.rx_content_left == 0 && this.rx_pad_left == 0 && this.rx_expect_direct_after {
-                        this.rx_direct = true;
+                    if this.rx_content_left == 0 && this.rx_pad_left == 0 {
+                        this.finish_pending_vision_transition();
                     }
                     continue;
                 }
@@ -953,8 +1025,8 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                     let n = this.rx_raw.len().min(this.rx_pad_left);
                     this.rx_raw.drain(..n);
                     this.rx_pad_left -= n;
-                    if this.rx_pad_left == 0 && this.rx_expect_direct_after {
-                        this.rx_direct = true;
+                    if this.rx_pad_left == 0 {
+                        this.finish_pending_vision_transition();
                     }
                     continue;
                 }
@@ -975,9 +1047,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for VisionStream<S> {
                     this.rx_raw.drain(..5);
                     this.rx_content_left = content_len;
                     this.rx_pad_left = pad_len;
-                    this.rx_expect_direct_after = cmd == VISION_CMD_END || cmd == VISION_CMD_DIRECT;
-                    if content_len == 0 && pad_len == 0 && this.rx_expect_direct_after {
-                        this.rx_direct = true;
+                    this.rx_expect_end_after = cmd == VISION_CMD_END;
+                    this.rx_expect_raw_after = cmd == VISION_CMD_DIRECT;
+                    if content_len == 0 && pad_len == 0 {
+                        this.finish_pending_vision_transition();
                     }
                     continue;
                 }
@@ -1110,5 +1183,55 @@ mod tests {
         let target = crate::TargetAddr::Domain("example.com".into(), 443);
         let long_flow = "a".repeat(200);
         assert!(encode_vless_reality_header(&uuid, &target, Some(&long_flow)).is_err());
+    }
+
+    #[tokio::test]
+    async fn vision_cmd_direct_sets_rx_direct_flag_after_content_and_pad() {
+        use tokio::io::AsyncReadExt;
+
+        let uuid = [0xabu8; 16];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&uuid);
+        wire.push(VISION_CMD_DIRECT);
+        wire.extend_from_slice(&5u16.to_be_bytes());
+        wire.extend_from_slice(&3u16.to_be_bytes());
+        wire.extend_from_slice(b"HELLO");
+        wire.extend_from_slice(&[0x11, 0x22, 0x33]);
+        wire.extend_from_slice(b"RAW");
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut s = VisionStream::new_with_rx_direct(std::io::Cursor::new(wire), uuid, Arc::clone(&flag));
+
+        let mut first = [0u8; 5];
+        s.read_exact(&mut first).await.unwrap();
+        assert_eq!(&first, b"HELLO");
+        assert!(!flag.load(Ordering::Acquire), "flag must wait until padding is drained");
+
+        let mut tail = [0u8; 3];
+        s.read_exact(&mut tail).await.unwrap();
+        assert_eq!(&tail, b"RAW");
+        assert!(flag.load(Ordering::Acquire), "flag must flip true after cmd=DIRECT pad completes");
+    }
+
+    #[tokio::test]
+    async fn vision_cmd_end_keeps_outer_tls_decryption_enabled() {
+        use tokio::io::AsyncReadExt;
+
+        let uuid = [0xcdu8; 16];
+        let mut wire = Vec::new();
+        wire.extend_from_slice(&uuid);
+        wire.push(VISION_CMD_END);
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        wire.extend_from_slice(&2u16.to_be_bytes());
+        wire.extend_from_slice(b"OK");
+        wire.extend_from_slice(&[0xaa, 0xbb]);
+        wire.extend_from_slice(b"TAIL");
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let mut s = VisionStream::new_with_rx_direct(std::io::Cursor::new(wire), uuid, Arc::clone(&flag));
+        let mut out = String::new();
+        s.read_to_string(&mut out).await.unwrap();
+        assert_eq!(out, "OKTAIL");
+        assert!(!flag.load(Ordering::Acquire), "cmd=END must not disable outer TLS decryption");
     }
 }

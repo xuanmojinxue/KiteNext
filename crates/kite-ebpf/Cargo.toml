@@ -14,6 +14,9 @@ kite-ebpf-abi = { path = "../kite-ebpf-abi" }
 default = []
 # Enable exact `bpf_get_current_pid_tgid` self-bypass (Linux 5.7+ / 6.6+ only).
 modern-pid-bypass = []
+# Enable true transparent TCP TPROXY marking via `bpf_setsockopt(SO_MARK)`
+# without rewriting `user_ip4`/`user_port` (Linux 5.8+ / 6.6+ only).
+tproxy-mark = ["modern-pid-bypass"]
 
 [[bin]]
 name = "kite-ebpf"

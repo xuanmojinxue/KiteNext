@@ -7,7 +7,10 @@
 
 use crate::rules::{DomainMatch, DomainRules};
 use crate::sniffer::sniff_domain;
-use crate::uds_ctl::{ConnRecord, MODE_DIRECT, MODE_GLOBAL, RuntimeStats};
+use crate::uds_ctl::{
+    ConnRecord, MODE_DIRECT, MODE_GLOBAL, RuntimeStats, SwitchEpoch, is_switch_triggered,
+    wait_for_switch,
+};
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use kite_proto::{DirectOutbound, Outbound, TargetAddr, group::NodeGroup};
@@ -40,6 +43,7 @@ pub struct ShareContext {
     pub lan_enabled: Arc<AtomicBool>,
     pub hotspot_enabled: Arc<AtomicBool>,
     pub share_notify: Arc<Notify>,
+    pub switch_tx: Arc<tokio::sync::watch::Sender<SwitchEpoch>>,
 }
 
 fn is_allowed_lan_peer(ip: IpAddr) -> bool {
@@ -274,6 +278,8 @@ async fn dial_and_relay(
         MODE_GLOBAL => true,
         _ => dm != DomainMatch::Direct,
     };
+    let mut switch_rx = ctx.switch_tx.subscribe();
+    let start_epoch = *switch_rx.borrow_and_update();
     let selected = if use_proxy {
         ctx.node_group.as_ref().and_then(|g| g.select_best())
     } else {
@@ -331,12 +337,21 @@ async fn dial_and_relay(
     if let Some(data) = initial_payload {
         outbound.write_all(data).await?;
     }
+    if is_switch_triggered(start_epoch, *switch_rx.borrow_and_update(), use_proxy) {
+        debug!(%source_tag, "dropped newly dialed share relay due to node/mode switch");
+        return Ok(());
+    }
     ctx.stats.active_conns.fetch_add(1, Ordering::Relaxed);
     let mut counted = ShareCounting {
         inner: outbound,
         stats: Arc::clone(&ctx.stats),
     };
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut counted).await;
+    tokio::select! {
+        _ = tokio::io::copy_bidirectional(&mut client, &mut counted) => {}
+        _ = wait_for_switch(&mut switch_rx, start_epoch, use_proxy) => {
+            debug!(%source_tag, "closed active share relay due to node/mode switch");
+        }
+    }
     ctx.stats.active_conns.fetch_sub(1, Ordering::Relaxed);
     Ok(())
 }

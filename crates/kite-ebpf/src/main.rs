@@ -3,6 +3,8 @@
 
 #[cfg(feature = "modern-pid-bypass")]
 use aya_ebpf::helpers::bpf_get_current_pid_tgid;
+#[cfg(feature = "tproxy-mark")]
+use aya_ebpf::helpers::{bpf_getsockopt, bpf_setsockopt};
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB},
     helpers::{bpf_get_current_uid_gid, bpf_get_socket_cookie, bpf_ktime_get_ns},
@@ -10,13 +12,20 @@ use aya_ebpf::{
     maps::{Array, HashMap, LpmTrie, LruHashMap, lpm_trie::Key as LpmKey},
     programs::{SockAddrContext, SockOpsContext},
 };
+#[cfg(feature = "tproxy-mark")]
+use kite_ebpf_abi::DEFAULT_PENDING_TPROXY_MARK;
 use kite_ebpf_abi::{
-    AF_INET_VALUE, AF_INET6_VALUE, DirectEntry, KiteParams, SockMeta, TcpHandoverKey, sock_flags,
-    uid_policy,
+    AF_INET_VALUE, AF_INET6_VALUE, DirectEntry, KiteParams, SockMeta,
+    TcpHandoverKey, param_flags, sock_flags, uid_policy,
 };
 
 const IPPROTO_TCP: u32 = 6;
+const IPPROTO_UDP: u32 = 17;
 const LOOPBACK_V4_NE: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
+#[cfg(feature = "tproxy-mark")]
+const SOL_SOCKET: i32 = 1;
+#[cfg(feature = "tproxy-mark")]
+const SO_MARK: i32 = 36;
 
 #[map]
 static PARAMS: Array<KiteParams> = Array::with_max_entries(1, 0);
@@ -136,13 +145,63 @@ fn stage_sock_meta(sock_cookie: u64, meta: &SockMeta, uid: u32) -> Option<i32> {
     None
 }
 
+#[cfg(feature = "tproxy-mark")]
+#[inline(always)]
+fn read_so_mark(ctx: &SockAddrContext) -> u32 {
+    let mut mark: u32 = 0;
+    let rc = unsafe {
+        bpf_getsockopt(
+            ctx.sock_addr as *mut core::ffi::c_void,
+            SOL_SOCKET,
+            SO_MARK,
+            (&mut mark as *mut u32).cast(),
+            core::mem::size_of::<u32>() as i32,
+        )
+    };
+    if rc == 0 { mark } else { 0 }
+}
+
+#[cfg(feature = "tproxy-mark")]
+#[inline(always)]
+fn set_pending_mark(ctx: &SockAddrContext, old_mark: u32, enable: bool) -> bool {
+    let mut new_mark: u32 = if enable {
+        old_mark | DEFAULT_PENDING_TPROXY_MARK
+    } else {
+        old_mark & !DEFAULT_PENDING_TPROXY_MARK
+    };
+    if new_mark == old_mark {
+        return true;
+    }
+    let rc = unsafe {
+        bpf_setsockopt(
+            ctx.sock_addr as *mut core::ffi::c_void,
+            SOL_SOCKET,
+            SO_MARK,
+            (&mut new_mark as *mut u32).cast(),
+            core::mem::size_of::<u32>() as i32,
+        )
+    };
+    rc == 0
+}
+
+#[cfg(feature = "tproxy-mark")]
+#[inline(always)]
+fn apply_tproxy_mark(ctx: &SockAddrContext, old_mark: u32) -> bool {
+    // Mark as PENDING (not the ip-rule fwmark!) so the kernel selects the real
+    // WAN source IP first; `mangle OUTPUT` promotes it to `DEFAULT_TPROXY_MARK`
+    // and triggers `ip_route_me_harder` onto `lo`.
+    set_pending_mark(ctx, old_mark, true)
+}
+
 #[cgroup_sock_addr(connect4)]
 pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
     let Some(p) = params() else {
         return 1;
     };
     let sa = unsafe { &mut *ctx.sock_addr };
-    if sa.protocol != IPPROTO_TCP {
+    let is_tcp = sa.protocol == IPPROTO_TCP;
+    let is_udp = sa.protocol == IPPROTO_UDP;
+    if !is_tcp && !is_udp {
         return 1;
     }
     let uid = bpf_get_current_uid_gid() as u32;
@@ -158,6 +217,28 @@ pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
         if uid == 0 {
             return 1;
         }
+    }
+    #[cfg(feature = "tproxy-mark")]
+    let old_mark = {
+        let m = read_so_mark(&ctx);
+        if (m & p.bypass_mark) != 0 {
+            return 1;
+        }
+        m
+    };
+    #[cfg(not(feature = "tproxy-mark"))]
+    if !is_tcp {
+        return 1;
+    }
+    #[cfg(feature = "tproxy-mark")]
+    if is_udp {
+        if (p.flags & param_flags::TPROXY_UDP) == 0 || uid == 0 {
+            return 1;
+        }
+        let orig_ip_bytes = sa.user_ip4.to_ne_bytes();
+        let bypass = should_bypass_v4(orig_ip_bytes, uid, p.policy_epoch);
+        let _ = set_pending_mark(&ctx, old_mark, !bypass);
+        return 1;
     }
     let orig_ip_bytes = sa.user_ip4.to_ne_bytes();
     if should_bypass_v4(orig_ip_bytes, uid, p.policy_epoch) {
@@ -179,6 +260,21 @@ pub fn kite_connect4(ctx: SockAddrContext) -> i32 {
         _pad: 0,
     };
 
+    #[cfg(feature = "tproxy-mark")]
+    if (p.flags & param_flags::TPROXY_TCP) != 0 {
+        if sock_cookie != 0 {
+            let _ = SOCK_META.insert(&sock_cookie, &meta, 0);
+        }
+        if !apply_tproxy_mark(&ctx, old_mark) {
+            if sock_cookie != 0 {
+                let _ = SOCK_META.remove(&sock_cookie);
+            }
+            return if is_force_proxy(uid) { 0 } else { 1 };
+        }
+        // True transparent proxy: DO NOT rewrite `user_ip4` or `user_port`.
+        return 1;
+    }
+
     if let Some(verdict) = stage_sock_meta(sock_cookie, &meta, uid) {
         return verdict;
     }
@@ -194,7 +290,9 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
         return 1;
     };
     let sa = unsafe { &mut *ctx.sock_addr };
-    if sa.protocol != IPPROTO_TCP {
+    let is_tcp = sa.protocol == IPPROTO_TCP;
+    let is_udp = sa.protocol == IPPROTO_UDP;
+    if !is_tcp && !is_udp {
         return 1;
     }
     let uid = bpf_get_current_uid_gid() as u32;
@@ -211,10 +309,36 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
             return 1;
         }
     }
+    #[cfg(feature = "tproxy-mark")]
+    let old_mark = {
+        let m = read_so_mark(&ctx);
+        if (m & p.bypass_mark) != 0 {
+            return 1;
+        }
+        m
+    };
+    #[cfg(not(feature = "tproxy-mark"))]
+    if !is_tcp {
+        return 1;
+    }
     let orig_ip6: [u8; 16] = unsafe {
         core::mem::transmute::<[u32; 4], [u8; 16]>(sa.user_ip6)
     };
     let v4_mapped = is_v4_mapped_v6(&orig_ip6);
+
+    #[cfg(feature = "tproxy-mark")]
+    if is_udp {
+        if (p.flags & param_flags::TPROXY_UDP) == 0 || uid == 0 {
+            return 1;
+        }
+        let bypass = if v4_mapped {
+            should_bypass_v4([orig_ip6[12], orig_ip6[13], orig_ip6[14], orig_ip6[15]], uid, p.policy_epoch)
+        } else {
+            should_bypass_v6(&orig_ip6, uid, p.policy_epoch)
+        };
+        let _ = set_pending_mark(&ctx, old_mark, !bypass);
+        return 1;
+    }
 
     if v4_mapped {
         let v4 = [orig_ip6[12], orig_ip6[13], orig_ip6[14], orig_ip6[15]];
@@ -259,6 +383,21 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
         _pad: 0,
     };
 
+    #[cfg(feature = "tproxy-mark")]
+    if (p.flags & param_flags::TPROXY_TCP) != 0 {
+        if sock_cookie != 0 {
+            let _ = SOCK_META.insert(&sock_cookie, &meta, 0);
+        }
+        if !apply_tproxy_mark(&ctx, old_mark) {
+            if sock_cookie != 0 {
+                let _ = SOCK_META.remove(&sock_cookie);
+            }
+            return if is_force_proxy(uid) { 0 } else { 1 };
+        }
+        // True transparent proxy: DO NOT rewrite `user_ip6` or `user_port`.
+        return 1;
+    }
+
     if let Some(verdict) = stage_sock_meta(sock_cookie, &meta, uid) {
         return verdict;
     }
@@ -278,6 +417,90 @@ pub fn kite_connect6(ctx: SockAddrContext) -> i32 {
     1
 }
 
+#[inline(always)]
+fn should_bypass_v6(orig_ip6: &[u8; 16], uid: u32, policy_epoch: u32) -> bool {
+    if is_loopback_or_unspec_v6(orig_ip6) {
+        return true;
+    }
+    if let Some(&flags) = unsafe { UID_POLICY.get(&uid) } {
+        if (flags & uid_policy::FORCE_DIRECT) != 0 {
+            return true;
+        }
+        if (flags & (uid_policy::SKIP_DIRECT_MAP | uid_policy::FORCE_PROXY)) != 0 {
+            return false;
+        }
+    }
+    let key = LpmKey::new(128, *orig_ip6);
+    if let Some(entry) = DIRECT_V6.get(&key) {
+        return is_direct_entry_valid(entry, policy_epoch);
+    }
+    false
+}
+
+#[cfg(feature = "tproxy-mark")]
+#[cgroup_sock_addr(sendmsg4)]
+pub fn kite_sendmsg4(ctx: SockAddrContext) -> i32 {
+    let Some(p) = params() else {
+        return 1;
+    };
+    if (p.flags & param_flags::TPROXY_UDP) == 0 {
+        return 1;
+    }
+    let uid = bpf_get_current_uid_gid() as u32;
+    if uid == 0 {
+        return 1;
+    }
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    if tgid == p.kite_pid {
+        return 1;
+    }
+    let old_mark = read_so_mark(&ctx);
+    if (old_mark & p.bypass_mark) != 0 {
+        return 1;
+    }
+    let sa = unsafe { &*ctx.sock_addr };
+    let orig_ip_bytes = sa.user_ip4.to_ne_bytes();
+    let bypass = should_bypass_v4(orig_ip_bytes, uid, p.policy_epoch);
+    let _ = set_pending_mark(&ctx, old_mark, !bypass);
+    1
+}
+
+#[cfg(feature = "tproxy-mark")]
+#[cgroup_sock_addr(sendmsg6)]
+pub fn kite_sendmsg6(ctx: SockAddrContext) -> i32 {
+    let Some(p) = params() else {
+        return 1;
+    };
+    if (p.flags & param_flags::TPROXY_UDP) == 0 {
+        return 1;
+    }
+    let uid = bpf_get_current_uid_gid() as u32;
+    if uid == 0 {
+        return 1;
+    }
+    let tgid = (bpf_get_current_pid_tgid() >> 32) as u32;
+    if tgid == p.kite_pid {
+        return 1;
+    }
+    let old_mark = read_so_mark(&ctx);
+    if (old_mark & p.bypass_mark) != 0 {
+        return 1;
+    }
+    let sa = unsafe { &*ctx.sock_addr };
+    let orig_ip6: [u8; 16] = unsafe { core::mem::transmute::<[u32; 4], [u8; 16]>(sa.user_ip6) };
+    let bypass = if is_v4_mapped_v6(&orig_ip6) {
+        should_bypass_v4(
+            [orig_ip6[12], orig_ip6[13], orig_ip6[14], orig_ip6[15]],
+            uid,
+            p.policy_epoch,
+        )
+    } else {
+        should_bypass_v6(&orig_ip6, uid, p.policy_epoch)
+    };
+    let _ = set_pending_mark(&ctx, old_mark, !bypass);
+    1
+}
+
 #[sock_ops]
 pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
     if ctx.op() != BPF_SOCK_OPS_ACTIVE_ESTABLISHED_CB {
@@ -286,11 +509,14 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
     let Some(p) = params() else {
         return 1;
     };
-    let rp = ctx.remote_port();
-    let remote_port = u16::from_be(rp as u16);
-    let remote_port_hi = u16::from_be((rp >> 16) as u16);
-    if remote_port != p.tcp_proxy_port && remote_port_hi != p.tcp_proxy_port {
-        return 1;
+    let tproxy_mode = (p.flags & param_flags::TPROXY_TCP) != 0;
+    if !tproxy_mode {
+        let rp = ctx.remote_port();
+        let remote_port = u16::from_be(rp as u16);
+        let remote_port_hi = u16::from_be((rp >> 16) as u16);
+        if remote_port != p.tcp_proxy_port && remote_port_hi != p.tcp_proxy_port {
+            return 1;
+        }
     }
     let sock_cookie = unsafe { bpf_get_socket_cookie(ctx.ops as *mut core::ffi::c_void) };
     if sock_cookie == 0 {
@@ -300,6 +526,11 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
         return 1;
     };
     let meta_val = *meta;
+    let key_port = if tproxy_mode {
+        meta_val.orig_port
+    } else {
+        p.tcp_proxy_port
+    };
 
     let family = ctx.family() as u16;
     if family == AF_INET_VALUE {
@@ -309,7 +540,7 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
         let key = TcpHandoverKey {
             src_ip,
             src_port: ctx.local_port() as u16,
-            proxy_port: p.tcp_proxy_port,
+            proxy_port: key_port,
             family,
             _pad: 0,
         };
@@ -333,7 +564,7 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
             TcpHandoverKey {
                 src_ip: v4_src,
                 src_port: ctx.local_port() as u16,
-                proxy_port: p.tcp_proxy_port,
+                proxy_port: key_port,
                 family: AF_INET_VALUE,
                 _pad: 0,
             }
@@ -341,7 +572,7 @@ pub fn kite_sock_ops(ctx: SockOpsContext) -> u32 {
             TcpHandoverKey {
                 src_ip,
                 src_port: ctx.local_port() as u16,
-                proxy_port: p.tcp_proxy_port,
+                proxy_port: key_port,
                 family,
                 _pad: 0,
             }

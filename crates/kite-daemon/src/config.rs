@@ -61,20 +61,28 @@ pub struct Hysteria2Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ListenConfig {
-    /// Loopback TCP handover port (0 = ephemeral).
+    /// Loopback TCP handover / TPROXY listener port (0 = ephemeral).
     pub tcp_port: u16,
-    /// Optional dual-stack UDP TPROXY port (0 = disabled).
+    /// Optional dual-stack UDP TPROXY port (0 = ephemeral when `udp_tproxy` is enabled).
     pub udp_port: u16,
+    /// Enable transparent UDP + Split DNS TPROXY in `tproxy` mode (defaults to `true`).
+    pub udp_tproxy: Option<bool>,
     /// Optional cgroup2 root override (auto-detected if None).
     pub cgroup: Option<String>,
+    /// TCP interception backend: `"tproxy"` (true transparent, keeps real
+    /// `getpeername()`), `"redirect"` (legacy rewrite to `127.0.0.1`), or
+    /// `"auto"` (use `"tproxy"` on Linux >= 5.8, else `"redirect"`).
+    pub mode: Option<String>,
 }
 
 impl Default for ListenConfig {
     fn default() -> Self {
         Self {
-            tcp_port: 12346,
+            tcp_port: 0,
             udp_port: 0,
+            udp_tproxy: Some(true),
             cgroup: None,
+            mode: Some("auto".to_string()),
         }
     }
 }
@@ -113,6 +121,9 @@ pub struct PolicyConfig {
 pub struct ControlConfig {
     /// Unix Domain Socket path for local control plane (`SO_PEERCRED` auth).
     pub uds_path: String,
+    /// Optional Linux abstract namespace socket name. Set to `""` to disable
+    /// abstract socket exposure in `/proc/net/unix`.
+    pub abstract_name: Option<String>,
     /// Allowed client UIDs (root=0 is always allowed).
     pub allowed_uids: Vec<u32>,
 }
@@ -121,6 +132,8 @@ impl Default for ControlConfig {
     fn default() -> Self {
         Self {
             uds_path: "/data/adb/kite-next/run/ctl.sock".to_string(),
+            // Default off so `/proc/net/unix` never exposes `@kitenext_ctl`.
+            abstract_name: Some(String::new()),
             allowed_uids: Vec::new(),
         }
     }
@@ -146,7 +159,7 @@ mod tests {
     #[test]
     fn parses_minimal_and_full_toml_configs() {
         let cfg = KiteConfig::parse("").unwrap();
-        assert_eq!(cfg.listen.tcp_port, 12346);
+        assert_eq!(cfg.listen.tcp_port, 0);
         assert_eq!(cfg.control.uds_path, "/data/adb/kite-next/run/ctl.sock");
 
         let full = r#"
